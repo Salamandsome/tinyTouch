@@ -124,6 +124,11 @@ class Fixture(unittest.TestCase):
         self.out, self.flushed = out.getvalue(), out.flushed
         return code
 
+    def entries(self, kind=None):
+        """The journal entries sent, or those of one kind."""
+        return [e for e in self.systemd.journal
+                if kind is None or e["MESSAGE_ID"] == tp.MESSAGE_IDS[kind]]
+
     def assert_card_left_clean(self):
         self.assertEqual(self.scard.outside_transaction, 0)
         self.assertEqual(self.scard.in_transaction, set())
@@ -131,7 +136,8 @@ class Fixture(unittest.TestCase):
         self.assertEqual(self.scard.contexts, self.scard.released)
 
     def results(self):
-        return [line for _, line in self.logs]
+        """The text of every event: journal entries, then any syslog lines."""
+        return [e["MESSAGE"] for e in self.systemd.journal] + [line for _, line in self.logs]
 
 
 class VerifyTest(Fixture):
@@ -256,8 +262,8 @@ class VerifyTest(Fixture):
         self.assertEqual(self.card.results, [0x9000, 0x6982, 0x9000, 0x6982, 0x9000])
         self.assertEqual(self.out, "An earlier touch was ignored; touch again.\n" + PROMPT + "\n")
         self.assertEqual(sum("event=stale_window" in line for line in self.results()), 1)
-        self.assertEqual([p for p, line in self.logs if "stale_window" in line],
-                         [tp.syslog.LOG_WARNING])
+        self.assertEqual([e["PRIORITY"] for e in self.entries("stale_window")],
+                         [str(tp.syslog.LOG_WARNING)])
 
     def test_stale_auth_window_is_drained(self):
         self.card.auth()  # the CLI's serial AUTH: eight operations, slots may repeat
@@ -397,15 +403,19 @@ class VerifyTest(Fixture):
             self.assertEqual(self.run_main("--timeout", "5"), 1)
         self.assertLess(self.elapsed, 1.0)
         self.assert_card_left_clean()
-        self.assertIn(f"service=tinytouch-test user={USER} tty= result=password reason=parent_gone",
-                      self.results()[-1])
+        self.assertIn(f"service=tinytouch-test user={USER} tty= mode=timed result=password "
+                      "reason=parent_gone", self.results()[-1])
 
     def test_log_failure_does_not_change_the_result(self):
         def broken(priority, line):
             raise OSError("no syslog")
-        self.card.on_ga[2] = "touch"
-        with mock.patch.object(tp, "write_log", broken):
-            self.assertEqual(self.run_main("--timeout", "5"), 0)
+        for journal in (-111, OSError("no journal")):
+            with self.subTest(journal=journal):
+                self.systemd.journal_error = journal
+                self.card.window = None
+                self.card.on_ga = {self.card.ga_count + 2: "touch"}
+                with mock.patch.object(tp, "write_log", broken):
+                    self.assertEqual(self.run_main("--timeout", "5"), 0)
 
     def test_timeout_zero_waits_until_parent_goes(self):
         calls = []
@@ -713,9 +723,10 @@ class LibraryTest(unittest.TestCase):
     """The ctypes bindings load; nothing here calls into them (that would ask the system)."""
 
     def test_libsystemd(self):
-        sd = tp.Systemd()
-        for name in ("sd_pid_get_session", "sd_session_is_remote"):
-            self.assertIsNotNone(getattr(sd.lib, name).restype)
+        lib, c = tp.Systemd().lib, tp.ctypes
+        self.assertEqual(tuple(lib.sd_pid_get_session.argtypes),
+                         (c.c_int, c.POINTER(c.c_void_p)))
+        self.assertEqual(tuple(lib.sd_session_is_remote.argtypes), (c.c_char_p,))
 
 
 class LogTest(Fixture):
@@ -726,7 +737,7 @@ class LogTest(Fixture):
         env = dict(self.env, PAM_SERVICE="evil\x1b[2J\nservice=" + "x" * 200,
                    PAM_TTY="\r\x07", PAM_USER=USER)
         self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
-        text = "\n".join(self.results())
+        text = "\n".join(self.results() + [f"{k}={v}" for e in self.entries() for k, v in e.items()])
         secrets = [s.hex() for s in self.card.signatures + self.card.blocks]
         secrets += [b.hex()[-64:] for b in self.card.blocks]  # SHA-256(nonce)
         der = spki_der(self.card.key)
@@ -734,15 +745,113 @@ class LogTest(Fixture):
         for secret in secrets:
             self.assertNotIn(secret, text)
             self.assertNotIn(secret.upper(), text)
-        for _, line in self.logs:
+        for line in self.results():
             self.assertTrue(line.isprintable(), line)
             for value in re.findall(r"=(\S*)", line):
                 self.assertLessEqual(len(value), 64 + 12)
+        for entry in self.entries():
+            for name, value in entry.items():
+                self.assertRegex(name, r"^[A-Z][A-Z0-9_]{0,63}$")
+                self.assertTrue(value.isprintable(), value)
         service = re.search(r"service=(\S+)", self.results()[-1])[1]
         self.assertLessEqual(len(service), 64)
         self.assertNotIn("\x1b", service)
         self.assertIn(f"key={tp.key_id(der)[:16]} ", self.results()[-1])
-        self.assertEqual(self.logs[-1][0], tp.syslog.LOG_NOTICE)
+        self.assertEqual(self.entries()[-1]["PRIORITY"], str(tp.syslog.LOG_NOTICE))
+
+
+
+class EventTest(Fixture):
+    """Journal entries a tray reads: fixed MESSAGE_IDs, structured fields, the text unchanged."""
+
+    def setUp(self):
+        super().setUp()
+        self.enrol_keys(self.card.key)
+
+    def test_ids_are_fixed_128_bit_values(self):
+        self.assertEqual(len(set(tp.MESSAGE_IDS.values())), len(tp.MESSAGE_IDS))
+        for kind, value in tp.MESSAGE_IDS.items():
+            self.assertRegex(value, r"^[0-9a-f]{32}$", kind)
+
+    def test_a_wait_sends_waiting_then_its_result(self):
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.run_main("--timeout", "5"), 0)
+        waiting, result = self.entries()
+        common = {"SYSLOG_IDENTIFIER": tp.IDENT, "SYSLOG_FACILITY": "10",
+                  "TINYTOUCH_SERVICE": "tinytouch-test", "TINYTOUCH_USER": USER,
+                  "TINYTOUCH_TTY": "", "TINYTOUCH_MODE": "timed"}
+        self.assertLessEqual(common.items(), waiting.items())
+        self.assertLessEqual(common.items(), result.items())
+        self.assertEqual(waiting["MESSAGE_ID"], tp.MESSAGE_IDS["waiting"])
+        self.assertEqual(waiting["PRIORITY"], str(tp.syslog.LOG_INFO))
+        self.assertEqual(waiting["TINYTOUCH_TIMEOUT"], "5")
+        self.assertEqual(waiting["MESSAGE"], f"service=tinytouch-test user={USER} tty= mode=timed "
+                                             "event=waiting timeout=5")
+        self.assertEqual(result["MESSAGE_ID"], tp.MESSAGE_IDS["result"])
+        self.assertEqual((result["TINYTOUCH_RESULT"], result["TINYTOUCH_REASON"]),
+                         ("ok", "verified"))
+        self.assertEqual(result["PRIORITY"], str(tp.syslog.LOG_NOTICE))
+        self.assertRegex(result["MESSAGE"], rf"^service=tinytouch-test user={USER} tty= "
+                                            r"mode=timed result=ok reason=verified "
+                                            r"key=[0-9a-f]{16} ms=\d+$")
+
+    def test_no_prompt_no_waiting_event(self):
+        subprocess.run(["rm", "-rf", str(self.sys / "bus" / "usb" / "devices" / "1-4")])
+        self.assertEqual(self.run_main("--timeout", "5"), 2)
+        self.assertEqual([e["MESSAGE_ID"] for e in self.entries()], [tp.MESSAGE_IDS["result"]])
+
+    def test_stale_window_has_its_id(self):
+        self.card.touch()
+        self.card.on_ga[3] = "touch"
+        self.assertEqual(self.run_main("--timeout", "5"), 0)
+        self.assertEqual([e["MESSAGE_ID"] for e in self.entries()],
+                         [tp.MESSAGE_IDS[k] for k in ("stale_window", "waiting", "result")])
+
+    def test_syslog_when_the_journal_fails(self):
+        def missing_library():
+            raise OSError("libsystemd.so.0: cannot open shared object file")
+        self.card.on_ga[2] = "touch"
+        self.systemd.journal_error = -111  # ECONNREFUSED
+        self.assertEqual(self.run_main("--timeout", "5"), 0)
+        self.assertEqual(self.entries(), [])
+        self.assertEqual([p for p, _ in self.logs], [tp.syslog.LOG_INFO, tp.syslog.LOG_NOTICE])
+        self.assertIn("event=waiting", self.logs[0][1])
+        self.assertIn("result=ok reason=verified", self.logs[1][1])
+        self.logs.clear()
+        with mock.patch.object(tp, "systemd", None), \
+                mock.patch.object(tp, "Systemd", missing_library):
+            self.assertEqual(self.run_main("--timeout", "5"), 1)  # remote_error, logged
+        self.assertIn("reason=remote_error", self.logs[-1][1])
+
+    def test_fallback_line_is_the_message(self):
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.run_main("--timeout", "5"), 0)
+        sent = [e["MESSAGE"] for e in self.entries()]
+        self.systemd.journal, self.systemd.journal_error = [], -111
+        self.card.window = None
+        self.card.on_ga = {self.card.ga_count + 2: "touch"}
+        self.assertEqual(self.run_main("--timeout", "5"), 0)
+        strip_ms = lambda line: re.sub(r" ms=\d+$", "", line)
+        self.assertEqual([strip_ms(line) for _, line in self.logs], [strip_ms(m) for m in sent])
+
+    def test_internal_error_and_parent_gone_are_results(self):
+        self.card.on_ga[1] = lambda card: setattr(self.scard, "raise_at", self.scard.transmits + 1)
+        self.assertEqual(self.run_main("--timeout", "5"), 70)
+        self.assertEqual(self.entries()[-1]["MESSAGE_ID"], tp.MESSAGE_IDS["result"])
+        self.assertEqual(self.entries()[-1]["TINYTOUCH_ERROR"], "RuntimeError")
+        self.assertEqual(self.entries()[-1]["PRIORITY"], str(tp.syslog.LOG_ERR))
+
+
+class JournalBindingTest(unittest.TestCase):
+    def test_sendv_prototype(self):
+        c = tp.ctypes
+        self.assertEqual(tuple(tp.Systemd().lib.sd_journal_sendv.argtypes),
+                         (c.POINTER(tp.Iovec), c.c_int))
+
+    def test_iovecs_cover_each_field(self):
+        fields = [b"MESSAGE=a b", b"PRIORITY=6", b"TINYTOUCH_TTY="]
+        buffers, vector = tp.iovecs(fields)
+        self.assertEqual([tp.ctypes.string_at(v.iov_base, v.iov_len) for v in vector], fields)
 
 
 # A verifier process with the fakes patched in, for what needs a real process: fd 2, signals,

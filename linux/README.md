@@ -199,7 +199,8 @@ as an error. `--timeout` is the touch wait in seconds: the one place it is set.
   latest, or it exits when `sudo` is interrupted; either way the password prompt (or nothing,
   after Ctrl-C) follows.
 
-Each run logs one line to the system journal: `journalctl -t tinytouch-verify`.
+Each run's events go to the system journal (see Events, for trays):
+`journalctl -t tinytouch-verify`.
 
 ### Undo
 
@@ -247,6 +248,33 @@ console (Ctrl-Alt-F3) if root has a password.
   showing what you type; `stty sane` (typed blind) or `reset` fixes it.
 - Two prompts waiting at once (two terminals, or `sudo` and a polkit dialog) race for one touch:
   whichever asks first after the touch gets it.
+
+## Events, for trays
+
+The verifier sends each event to the journal with `SYSLOG_IDENTIFIER=tinytouch-verify` and
+facility `authpriv`, so `journalctl -t tinytouch-verify` shows them. Each kind of event has a
+fixed `MESSAGE_ID`, so a program can match it without reading the text:
+
+| Event | `MESSAGE_ID` | Sent when |
+|---|---|---|
+| waiting | `1ec68ffaa9ba47968cdeb372a343db0a` | the prompt is shown: a wait for a touch starts |
+| result | `fb7baa3bb7584ab9b96b41f482e4c30e` | the run ends |
+| stale_window | `ac9fe554729a4fbd9322c3faaadaeebc` | a touch made before the prompt was discarded |
+| paired | `7284f71682d54774a563af5e3ca2cee5` | pairing wrote a key file |
+
+`MESSAGE` is the event's `key=value` line, and each key also comes as its own field,
+`TINYTOUCH_<KEY>`: `SERVICE`, `USER` and `TTY` (as PAM gave them), `MODE` (`timed`, or
+`resident` for `--timeout 0`), and as the kind has them `EVENT`, `TIMEOUT` (the wait, in
+seconds), `RESULT`, `REASON` (for example `verified` or `timeout`), `KEY` (the start of the
+paired key's SHA-256), `MS` (the run's length) and `ERROR`. The events of one wait share the
+journal's `_PID`. If the journal cannot be reached, the line goes to syslog alone, without
+these fields. Events never hold the challenge, the signature or a key.
+
+Under `sudo` the verifier runs as root, so its events land in the system journal, which members
+of `wheel`, `adm` and `systemd-journal` can read, for example with
+`journalctl -f -t tinytouch-verify -o json`.
+
+## Tests
 
 The tests are run by hand, from the repository root:
 

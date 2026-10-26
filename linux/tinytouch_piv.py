@@ -146,7 +146,16 @@ class NotFound(Exception):
         self.code, self.reason = code, reason
 
 
-# Logging: authpriv, one key=value line per run. Never the nonce, the signature or a key.
+# Events: one journal entry each, with a fixed MESSAGE_ID per kind (a tray matches IDs, not
+# text), the event's key=value line as MESSAGE and each value as a TINYTOUCH_<KEY> field; the
+# syslog line alone if the journal cannot be reached. Never the nonce, the signature or a key.
+MESSAGE_IDS = {
+    "waiting": "1ec68ffaa9ba47968cdeb372a343db0a",  # the prompt is shown
+    "result": "fb7baa3bb7584ab9b96b41f482e4c30e",  # the run's outcome
+    "stale_window": "ac9fe554729a4fbd9322c3faaadaeebc",  # a touch made before the prompt
+    "paired": "7284f71682d54774a563af5e3ca2cee5",  # pairing wrote a key file
+}
+
 
 def write_log(priority: int, line: str) -> None:
     syslog.openlog(IDENT, syslog.LOG_PID, syslog.LOG_AUTHPRIV)
@@ -160,11 +169,29 @@ def clean(value: object) -> str:
     return text.replace(" ", "_").replace("=", "_")[:64]
 
 
-def log(priority: int, **fields: object) -> None:
+def journal_fields(kind: str, priority: int, text: str, values: dict[str, str]) -> list[bytes]:
+    fields = {"MESSAGE": text, "MESSAGE_ID": MESSAGE_IDS[kind], "PRIORITY": priority,
+              "SYSLOG_IDENTIFIER": IDENT, "SYSLOG_FACILITY": syslog.LOG_AUTHPRIV >> 3}
+    fields.update((f"TINYTOUCH_{key.upper()}", value) for key, value in values.items())
+    return [f"{name}={value}".encode() for name, value in fields.items()]
+
+
+def log(kind: str, priority: int, **fields: object) -> None:
+    """One event; a broken journal or logger never changes the result."""
     try:
-        write_log(priority, " ".join(f"{k}={clean(v)}" for k, v in fields.items()))
+        values = {key: clean(value) for key, value in fields.items()}
+        text = " ".join(f"{key}={value}" for key, value in values.items())
     except Exception:
-        pass  # a broken logger must not change the result
+        return
+    try:
+        if load_systemd().journal_sendv(journal_fields(kind, priority, text, values)) >= 0:
+            return
+    except Exception:
+        pass
+    try:
+        write_log(priority, text)
+    except Exception:
+        pass
 
 
 # Process guards.
@@ -214,6 +241,8 @@ class Systemd:
         lib.sd_pid_get_session.restype = ctypes.c_int
         lib.sd_session_is_remote.argtypes = [ctypes.c_char_p]
         lib.sd_session_is_remote.restype = ctypes.c_int
+        lib.sd_journal_sendv.argtypes = [ctypes.POINTER(Iovec), ctypes.c_int]
+        lib.sd_journal_sendv.restype = ctypes.c_int
         libc.free.argtypes = [ctypes.c_void_p]
         libc.free.restype = None
         self.lib, self.libc = lib, libc
@@ -234,6 +263,23 @@ class Systemd:
     def session_is_remote(self, session: bytes) -> int:
         """sd_session_is_remote(3): positive if remote, 0 if not, a negative errno on error."""
         return self.lib.sd_session_is_remote(session)
+
+    def journal_sendv(self, fields: list[bytes]) -> int:
+        """sd_journal_sendv(3), one FIELD=value per item: 0, or a negative errno."""
+        buffers, vector = iovecs(fields)
+        return self.lib.sd_journal_sendv(vector, len(fields))
+
+
+class Iovec(ctypes.Structure):
+    _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+
+def iovecs(fields: list[bytes]):
+    """(the buffers, which must outlive the call; the struct iovec array over them)."""
+    buffers = [ctypes.create_string_buffer(field, len(field)) for field in fields]
+    vector = (Iovec * len(fields))(*(Iovec(ctypes.addressof(buffer), len(field))
+                                     for buffer, field in zip(buffers, fields)))
+    return buffers, vector
 
 
 def load_systemd() -> Systemd:
@@ -717,7 +763,7 @@ class Attempts:
 def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: str,
                 note=lambda event: None) -> tuple[int, str]:
     """Challenges until a signature, the end of the wait (Enter, the deadline) or PAM going
-    away; the prompt goes out after the first challenge (Attempts)."""
+    away; the prompt goes out after the first challenge (Attempts), then note("waiting")."""
     attempts = Attempts(card, key, note)
     prompted = False
     while True:
@@ -729,6 +775,7 @@ def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: str,
                 print(STALE, flush=True)
             print(prompt, flush=True)  # a whole line, flushed: pam_exec reads lines
             prompted = True
+            note("waiting")
         event = waiter.pause()
         if event:
             return PASSWORD, event
@@ -740,16 +787,19 @@ def service_label(service: str) -> str:
     return service if re.fullmatch(r"[A-Za-z0-9._-]{1,32}", service) else "this request"
 
 
-def verify(timeout: float, env: dict) -> int:
+def result_priority(code: int) -> int:
+    return syslog.LOG_NOTICE if code in (OK, PASSWORD, ABSENT, NO_KEY) else syslog.LOG_ERR
+
+
+def verify(timeout: float, env: dict, fields: dict) -> int:
+    """One PAM authentication; `fields` (service, user, tty, mode) go into every event."""
     start = time.monotonic()
     parent = getppid()
     service, tty_path = env.get("PAM_SERVICE", ""), env.get("PAM_TTY", "")
-    fields = {"service": service, "user": env.get("PAM_USER", ""), "tty": tty_path}
 
     def finish(code: int, reason: str, key: str = "") -> int:
-        priority = syslog.LOG_NOTICE if code in (OK, PASSWORD, ABSENT, NO_KEY) else syslog.LOG_ERR
-        log(priority, **fields, result=RESULTS[code], reason=reason, key=key[:16],
-            ms=int((time.monotonic() - start) * 1000))
+        log("result", result_priority(code), **fields, result=RESULTS[code], reason=reason,
+            key=key[:16], ms=int((time.monotonic() - start) * 1000))
         return code
 
     if env.get("PAM_TYPE") != "auth":
@@ -790,9 +840,12 @@ def verify(timeout: float, env: dict) -> int:
             noted = set()
 
             def note(event: str) -> None:
-                if event not in noted:
+                if event == "waiting":
+                    log("waiting", syslog.LOG_INFO, **fields, event=event,
+                        timeout=f"{timeout:g}")
+                elif event not in noted:
                     noted.add(event)
-                    log(syslog.LOG_WARNING, **fields, event=event, key=key_id(der)[:16])
+                    log(event, syslog.LOG_WARNING, **fields, event=event, key=key_id(der)[:16])
 
             with echo_off(tty):
                 try:
@@ -1035,7 +1088,7 @@ def enrol(name: str | None, timeout: float) -> int:
         except ConfigError as exc:
             say(f"error: wrote {path}, but the verifier will not accept it: {exc}")
             return CONFIG
-        log(syslog.LOG_NOTICE, user=name, result="paired", key=key_id(der)[:16])
+        log("paired", syslog.LOG_NOTICE, user=name, result="paired", key=key_id(der)[:16])
         say(f"Paired: wrote {path}")
         return OK
     except Malformed:
@@ -1088,7 +1141,7 @@ def main(argv: list[str], env: dict, *, guarded: bool = False) -> int:
         try:
             args = parser().parse_args(argv)
         except Usage:
-            log(syslog.LOG_ERR, result=RESULTS[CONFIG], reason="arguments")
+            log("result", syslog.LOG_ERR, result=RESULTS[CONFIG], reason="arguments")
             return CONFIG
         if args.help:
             print(parser().format_help(), end="", flush=True)
@@ -1099,14 +1152,17 @@ def main(argv: list[str], env: dict, *, guarded: bool = False) -> int:
                 guard(timeout + 55 if timeout else 0)  # the serial STATUS may take 20 s
             return enrol(args.user, timeout)
         timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
+        fields["mode"] = "timed" if timeout else "resident"
         if guarded:
             guard(timeout)
-        return verify(timeout, env)
+        return verify(timeout, env, fields)
     except ParentGone:
-        log(syslog.LOG_NOTICE, **fields, result=RESULTS[PASSWORD], reason="parent_gone")
+        log("result", result_priority(PASSWORD), **fields, result=RESULTS[PASSWORD],
+            reason="parent_gone")
         return PASSWORD
     except BaseException as exc:
-        log(syslog.LOG_ERR, **fields, result=RESULTS[INTERNAL], error=type(exc).__name__)
+        log("result", result_priority(INTERNAL), **fields, result=RESULTS[INTERNAL],
+            error=type(exc).__name__)
         return INTERNAL
 
 

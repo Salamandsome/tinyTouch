@@ -91,6 +91,12 @@ class TextTest(unittest.TestCase):
 
     def test_journal_identifier(self):
         self.assertIn(f"journalctl -t {tp.IDENT}", README)
+        self.assertIn(f"`SYSLOG_IDENTIFIER={tp.IDENT}`", README)
+
+    def test_readme_lists_exactly_the_message_ids(self):
+        rows = dict(re.findall(r"^\| (\w+) \| `([0-9a-f]{32})` \|", README, re.M))
+        self.assertEqual(rows, tp.MESSAGE_IDS)
+        self.assertEqual(set(re.findall(r"\b[0-9a-f]{32}\b", README)), set(tp.MESSAGE_IDS.values()))
 
 
 if __name__ == "__main__":
