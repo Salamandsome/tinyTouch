@@ -12,8 +12,23 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-HARNESS = Path(__file__).resolve().parents[1] / "tools" / "pam_harness.py"
+LINUX = Path(__file__).resolve().parents[1]
+HARNESS = LINUX / "tools" / "pam_harness.py"
+PAM_DIR = LINUX / "pam"
 SERVICE = "tinytouch-harness-test"
+sys.path.insert(0, str(LINUX))
+import tinytouch_piv as tp  # noqa: E402
+
+
+def verifier_lines(helper: Path) -> dict[str, str]:
+    """Each linux/pam service's pam_exec line, running `helper` instead of the verifier."""
+    lines = {}
+    for path in sorted(PAM_DIR.iterdir()):
+        for line in path.read_text().splitlines():
+            words = line.split()
+            if "pam_exec.so" in words:
+                lines[path.name] = " ".join(words[:words.index(str(tp.INSTALLED))] + [str(helper)])
+    return lines
 
 
 def module_exists(name: str) -> bool:
@@ -94,18 +109,22 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("hello from pam", done.stdout)
 
     @unittest.skipUnless(module_exists("pam_exec.so"), "pam_exec not found")
-    def test_pam_exec_stdout_and_sufficient(self):
+    def test_verifier_lines_pass_stdout_and_the_result(self):
+        # The lines of linux/pam with a script in the verifier's place: its output reaches the
+        # conversation, its exit 0 ends the stack, anything else falls through to pam_deny.
         script = self.confdir / "helper"
-        for code, expected in ((0, 0), (1, 7)):
-            with self.subTest(code=code):
-                script.write_text(f"#!/bin/sh\necho \"PAM_TTY=$PAM_TTY PAM_TYPE=$PAM_TYPE\"\n"
-                                  f"exit {code}\n")
-                script.chmod(0o755)
-                done = self.run_stack(f"auth sufficient pam_exec.so quiet quiet_log stdout "
-                                      f"{script}\nauth required pam_deny.so\n",
-                                      "--tty", "/dev/pts/999")
-                self.assertEqual(done.returncode, expected, done.stdout)
-                self.assertIn("PAM_TTY=/dev/pts/999 PAM_TYPE=auth", done.stdout)
+        lines = verifier_lines(script)
+        self.assertIn("sudo", lines)
+        for service, line in lines.items():
+            for code, expected in ((0, 0), (1, 7)):
+                with self.subTest(service=service, code=code):
+                    script.write_text(f"#!/bin/sh\necho \"PAM_TTY=$PAM_TTY PAM_TYPE=$PAM_TYPE\"\n"
+                                      f"exit {code}\n")
+                    script.chmod(0o755)
+                    done = self.run_stack(f"{line}\nauth required pam_deny.so\n",
+                                          "--tty", "/dev/pts/999")
+                    self.assertEqual(done.returncode, expected, done.stdout)
+                    self.assertIn("PAM_TTY=/dev/pts/999 PAM_TYPE=auth", done.stdout)
 
     def test_missing_service_file(self):
         done = subprocess.run([sys.executable, str(HARNESS), "absent-service", "--confdir",

@@ -104,8 +104,8 @@ With this set up, `sudo` asks for a touch on the tinyTouch before it asks for yo
 check is done by `tinytouch_piv.py`, run by PAM's stock `pam_exec` module: it sends the device's
 smart card a fresh random challenge, which the card signs with its 9A key only in the few
 seconds after an enrolled finger touched the sensor, and checks the signature against the public
-key paired with your user. The password always works too. Needs Python 3.10 or newer,
-`python-pyscard` and `python-cryptography`, and the smart-card setup above.
+key paired with your user. The password always works too. Needs `python-pyscard` and
+`python-cryptography`, and the smart-card setup above.
 
 ### Install
 
@@ -116,7 +116,7 @@ runs from the checkout as root.
     sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify
     sudo install -m 0644 linux/tinytouch_serial.py /usr/local/lib/tinytouch/
 
-Repeat the two `install` lines after updating the checkout.
+Repeat the install lines above after updating the checkout.
 
 ### Pair
 
@@ -129,9 +129,8 @@ Run it as yourself: it calls `sudo` itself to start the installed copy
 directly), and refuses to run as root, so no code from the checkout runs as root. Pairing refuses unless `status --check` passes, the device has keys and at least one finger
 is enrolled, and the serial port is free. It shows the key's SHA-256 fingerprint and asks for one
 touch, checked exactly as `sudo` will check it. A key already paired with another user is
-refused. An earlier key file for the same user is replaced, and its copy kept under
-`/var/lib/tinytouch/backup/<UTC time>/keys/`. After a factory reset the device has new keys:
-pair again.
+refused. An earlier key file for the same user is replaced, and its copy kept in a new backup
+folder (below), under `keys/`. After a factory reset the device has new keys: pair again.
 
 To try it without touching PAM (exit status 0 means verified):
 
@@ -139,37 +138,44 @@ To try it without touching PAM (exit status 0 means verified):
 
 (`$?` instead of `$status` in bash.)
 
+### Backups
+
+A file this setup replaces is first copied into a new backup folder,
+`/var/lib/tinytouch/backup/<UTC time>/`, readable by root only, and kept until you delete it.
+
 ### The sudo PAM file
+
+The lines tinyTouch adds to a PAM file are kept in `linux/pam/`, one file per service.
 
 On Arch, `/etc/pam.d/sudo` belongs to the `sudo` package as a backup file: an upgrade then
 leaves its new version beside it as `sudo.pacnew`, and `pacman -Qkk sudo` reports it modified.
 Before changing it, open a root shell in another terminal (`sudo -i`) and keep it open until
-`sudo` has been tried in a new terminal. Save the current file outside `/etc/pam.d`:
+`sudo` has been tried in a new terminal. Save the current file in a backup folder:
 
     sudo sh -c 'd=/var/lib/tinytouch/backup/$(date -u +%Y%m%dT%H%M%SZ) && install -d -m 0700 "$d" && cp -p /etc/pam.d/sudo "$d/sudo" && echo "$d"'
 
-Then, from the root shell, edit `/etc/pam.d/sudo` so it reads (the stock file plus the two lines
-after the first):
+Then add the lines of `linux/pam/sudo` after the file's first line, `#%PAM-1.0`:
 
-    #%PAM-1.0
+    sudo sed -i '1r linux/pam/sudo' /etc/pam.d/sudo
+
+These two lines:
+
     auth		requisite	pam_faillock.so preauth
     auth		sufficient	pam_exec.so quiet quiet_log stdout seteuid /usr/local/lib/tinytouch/tinytouch-verify --timeout 10
-    auth		include		system-auth
-    account		include		system-auth
-    session		include		system-auth
-    session		optional	pam_systemd.so class=none
 
-`requisite pam_faillock.so preauth` makes a locked-out user (five wrong passwords) fail before
-the touch is offered. `sufficient pam_exec.so` lets a verified touch complete the
-authentication; any other outcome goes on to the password. `quiet_log` keeps `pam_exec` from
-logging each fallback to the password as an error.
+`requisite pam_faillock.so preauth` makes a locked-out user (as many wrong passwords in a row as
+faillock's `deny`, in `/etc/security/faillock.conf`) fail before the touch is offered.
+`sufficient pam_exec.so` lets a verified touch complete the authentication; any other outcome
+goes on to the password. `quiet_log` keeps `pam_exec` from logging each fallback to the password
+as an error. `--timeout` is the touch wait in seconds: the one place it is set.
 
 ### What happens
 
 - With the device plugged in and paired, `sudo` shows
   `Touch tinyTouch to approve sudo, or press Enter for password.` A touch with an enrolled finger
-  approves the command. Enter goes straight to the password prompt. After 10 seconds without
-  either, the password prompt appears. Ctrl-C takes effect only once the touch wait has ended:
+  approves the command. Enter goes straight to the password prompt. When the wait set by
+  `--timeout` on the PAM line ends without either, the password prompt appears. Ctrl-C takes
+  effect only once the touch wait has ended:
   `pam_exec` runs the verifier detached from the terminal, and sudo acts on the interrupt after
   PAM returns. Press Enter to skip the wait. Anything typed while the touch line is shown is not
   echoed and is discarded: a password typed there must be typed again at the password prompt.
@@ -177,7 +183,7 @@ logging each fallback to the password as an error.
 - A touch made before the prompt appeared is not used; the verifier says
   `An earlier touch was ignored; touch again.` One touch approves one request.
 - After a wrong password, `sudo` runs the stack again, so the touch is offered again for another
-  10 seconds.
+  wait.
 - A touch starts sudo's timestamp exactly as a password does: later `sudo` commands in the same
   terminal don't ask again for a while.
 - During a faillock lockout `sudo` refuses silently, before the touch line, until the lockout
@@ -188,23 +194,24 @@ logging each fallback to the password as an error.
   their systemd login session, so the check is best-effort: a terminal multiplexer (tmux,
   screen) started at the desk and attached over SSH runs in the desk's session and counts as
   local.
-- If the verifier fails in any way, it is killed after 15 seconds at most, or exits when `sudo`
-  is interrupted; either way the password prompt (or nothing, after Ctrl-C) follows.
+- If the verifier fails in any way, its watchdog kills it 5 seconds after its wait ends at the
+  latest, or it exits when `sudo` is interrupted; either way the password prompt (or nothing,
+  after Ctrl-C) follows.
 
 Each run logs one line to the system journal: `journalctl -t tinytouch-verify`.
 
 ### Undo
 
-From the root shell, put the saved file back:
+From the root shell, put the saved file back from its backup folder:
 
-    cp /var/lib/tinytouch/backup/<UTC time>/sudo /etc/pam.d/sudo
+    cp <backup folder>/sudo /etc/pam.d/sudo
 
 and check that it is the packaged file again: the two hashes match, `cmp` prints nothing, and
 `pacman -Qkk sudo` (as root) no longer mentions `/etc/pam.d/sudo`:
 
     md5sum /etc/pam.d/sudo
     sed -n '/%BACKUP%/,$p' /var/lib/pacman/local/sudo-*/files | grep pam.d/sudo
-    cmp /etc/pam.d/sudo /var/lib/tinytouch/backup/<UTC time>/sudo
+    cmp /etc/pam.d/sudo <backup folder>/sudo
     pacman -Qkk sudo
 
 To remove everything: `rm -r /usr/local/lib/tinytouch /etc/tinytouch /var/lib/tinytouch`
@@ -222,7 +229,7 @@ console (Ctrl-Alt-F3) if root has a password.
   the password, but it has not had an outside review.
 - The fingerprint sensor has no liveness detection, and its false-match rate is not published.
 - Wrong fingers are not counted or rate-limited by the host, which cannot see them; the device
-  only waits 800 ms between attempts.
+  only waits its `touch_cooldown_ms` (800 ms by default) between attempts.
 - A factory reset makes new keys (the touch then stops working until you pair again) and turns
   `piv_auto_type` back on (`status --check` reports it).
 - A `tinytouch.py` command that asks for a touch also lets the card sign for 30 seconds without
@@ -235,7 +242,7 @@ console (Ctrl-Alt-F3) if root has a password.
   program running as you with access to the device can run such a command and spend those
   windows, but cannot get a `sudo` approved without that touch. With no finger enrolled, the
   command needs no touch at all.
-- If the verifier ever hangs and its 15-second watchdog kills it, the terminal may be left not
+- If the verifier ever hangs and its watchdog kills it, the terminal may be left not
   showing what you type; `stty sane` (typed blind) or `reset` fixes it.
 - Two prompts waiting at once (two terminals, or `sudo` and a polkit dialog) race for one touch:
   whichever asks first after the touch gets it.

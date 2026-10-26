@@ -858,11 +858,10 @@ class EnrolTest(Fixture):
         self.state = new_state(piv="ready", fingers={1: 4})
         self.device = FakeDevice(self.state)
         self.addCleanup(self.device.vanish)
-        self.installed = self.root / "usr" / "local" / "lib" / "tinytouch" / "tinytouch-verify"
+        self.installed = self.root / tp.INSTALLED.relative_to("/")
         self.installed.parent.mkdir(parents=True)
-        for directory in (self.root / "usr", self.root / "usr" / "local",
-                          self.root / "usr" / "local" / "lib", self.installed.parent):
-            directory.chmod(0o755)
+        for directory in self.installed.relative_to(self.root).parents:
+            (self.root / directory).chmod(0o755)
         self.installed.write_bytes((LINUX / "tinytouch_piv.py").read_bytes())
         self.installed.chmod(0o755)
         self.serial_copy = self.installed.parent / "tinytouch_serial.py"
