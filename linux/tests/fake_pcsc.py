@@ -84,6 +84,8 @@ class FakeCard:
         # GA number -> "touch" | "auth" (that window opens just before it runs) or a hook(card)
         self.on_ga: dict = {}
         self.tamper = None  # f(reply data) -> data, for a signed GA reply
+        self.select_failures = 0  # SELECTs answered 6A82 (as right after power-up, say)
+        self.garbled_certs = 0  # certificate reads answered with an object that does not parse
         self.chunk_ga = False  # return a signed GA reply through 61xx, as a short-Le reader may
         self.endless_61 = False  # GET RESPONSE never finishes
         self.get_responses = 0
@@ -140,6 +142,9 @@ class FakeCard:
         if ins == 0xA4:
             if data is None:
                 return sw(0x6700)
+            if self.select_failures > 0:
+                self.select_failures -= 1
+                return sw(0x6A82)
             return FCI + sw(0x9000) if data in (PIV_AID, PIV_AID_VERSIONED) else sw(0x6A82)
         if ins == 0xC0:
             return self.get_response(apdu)
@@ -199,6 +204,9 @@ class FakeCard:
             return sw(0x6700)
         if data != bytes.fromhex("5c035fc105") or not self.cert:
             return sw(0x6A88)
+        if self.garbled_certs > 0:
+            self.garbled_certs -= 1
+            return bytes.fromhex("530a" "7003300100" "710100" "fe00") + sw(0x9000)  # DER: no
         inner = b"\x70" + ber_len(len(self.cert)) + self.cert + b"\x71\x01\x00\xfe\x00"
         return self.chunked(b"\x53" + ber_len(len(inner)) + inner, le)
 
@@ -291,11 +299,28 @@ class FakeCard:
 
 
 class FakeScard:
-    """Module-shaped: the verifier calls these as scard.SCardX(...)."""
+    """Module-shaped: the verifier calls these as scard.SCardX(...). It answers as pcsc-lite
+    2.5.3's client library and pcscd do (winscard_clnt.c, winscard.c, readerfactory.c,
+    winscard_msg.c):
+
+    - an exclusive handle refuses every other connection, and an exclusive connection is refused
+      while any other handle is open (SCARD_E_SHARING_VIOLATION, at once);
+    - another client's transaction (hold_transaction) makes SCardConnect and
+      SCardBeginTransaction wait until it ends: the client library polls and never returns a
+      sharing violation from SCardBeginTransaction;
+    - after pcscd restarts (restart), every call on an old context or handle fails as the
+      closed socket does, SCARD_F_COMM_ERROR (or SCARD_E_NO_SERVICE when the write fails);
+      SCARD_E_INVALID_HANDLE is only for a context or handle the client never had or released;
+    - a handle whose reader went away (unplug) gets SCARD_E_INVALID_VALUE, as pcscd finds no
+      reader for it; plug brings a reader back, under a new name if given;
+    - pcscd refusing a client (its polkit check) closes the socket: SCardEstablishContext fails
+      (refuse_contexts); a refused connection is SCARD_W_SECURITY_VIOLATION (refuse_connects).
+    """
 
     SCARD_S_SUCCESS = 0
     SCARD_SCOPE_USER = 0
     SCARD_SCOPE_SYSTEM = 2
+    SCARD_SHARE_EXCLUSIVE = 1
     SCARD_SHARE_SHARED = 2
     SCARD_PROTOCOL_T0 = 1
     SCARD_PROTOCOL_T1 = 2
@@ -305,54 +330,146 @@ class FakeScard:
     SCARD_STATE_CHANGED = 2
     SCARD_STATE_EMPTY = 0x10
     SCARD_STATE_PRESENT = 0x20
+    SCARD_F_INTERNAL_ERROR = 0x80100001
     SCARD_E_INVALID_HANDLE = 0x80100003
     SCARD_E_UNKNOWN_READER = 0x80100009
     SCARD_E_TIMEOUT = 0x8010000A
     SCARD_E_SHARING_VIOLATION = 0x8010000B
     SCARD_E_NO_SMARTCARD = 0x8010000C
+    SCARD_E_INVALID_VALUE = 0x80100011
+    SCARD_F_COMM_ERROR = 0x80100013
     SCARD_E_READER_UNAVAILABLE = 0x80100017
     SCARD_E_NO_SERVICE = 0x8010001D
     SCARD_E_SERVICE_STOPPED = 0x8010001E
     SCARD_E_NO_READERS_AVAILABLE = 0x8010002E
+    SCARD_W_UNRESPONSIVE_CARD = 0x80100066
     SCARD_W_UNPOWERED_CARD = 0x80100067
     SCARD_W_RESET_CARD = 0x80100068
     SCARD_W_REMOVED_CARD = 0x80100069
+    SCARD_W_SECURITY_VIOLATION = 0x8010006A
 
     def __init__(self, cards: dict[str, FakeCard] | None = None):
         self.cards = {"tinyTouch 00 00": FakeCard()} if cards is None else cards
         self.lock = threading.Lock()
         self.hidden_polls = 0  # status-change waits before the readers show (cold pcscd)
         self.reset_at: set[int] = set()  # transmit numbers answered with SCARD_W_RESET_CARD
-        self.busy_begins = 0  # transactions refused with a sharing violation
+        self.locked_until = 0.0  # another client's transaction holds the card until then
         self.removed_at: int | None = None  # transmit number from which the card is gone
         self.raise_at: int | None = None  # transmit number that raises (an internal error)
         self.hang_at: int | None = None  # transmit number that never returns
+        self.failing_challenges_until = 0.0  # GENERAL AUTHENTICATEs fail (card error) until
         self.transmits = 0
         self.calls: list[str] = []
-        self.handles: dict[int, str] = {}
+        self.handles: dict[int, str] = {}  # the verifier's open handles: reader name
+        self.shares: dict[int, int] = {}  # share mode of every open handle, others' included
+        self.foreign: dict[int, str] = {}  # handles held by another client (hold)
+        self.connects: list[tuple[str, int]] = []  # (reader, share) of every connection made
         self.in_transaction: set[int] = set()
         self.outside_transaction = 0  # APDUs sent outside a transaction (must stay 0)
         self.reconnects = 0
         self.contexts = 0
         self.released = 0
+        self.live: set[int] = set()  # contexts pcscd knows
+        self.establish_times: list[float] = []
+        self.refuse_contexts = 0  # establishments refused (pcscd's polkit check)
+        self.refusal = self.SCARD_F_COMM_ERROR  # what a refused establishment returns
+        self.refuse_connects = 0  # connections refused (SCARD_W_SECURITY_VIOLATION)
+        self.connect_times: list[float] = []
         self.next_handle = 100
+        self.next_context = 0
+        self.gone_handles: set[int] = set()  # handles whose reader went away
+        self.dead_contexts: set[int] = set()  # contexts lost to a restart
+        self.dead_handles: set[int] = set()  # handles lost to a restart
+        self.dead_error = self.SCARD_F_COMM_ERROR
 
     @property
     def card(self) -> FakeCard:
         return next(iter(self.cards.values()))
 
+    # What another client or the system does.
+    def hold(self, reader: str, share: int) -> int:
+        """Another client connects to `reader` (a sudo waiting, say)."""
+        self.next_handle += 1
+        self.foreign[self.next_handle] = reader
+        self.shares[self.next_handle] = share
+        return self.next_handle
+
+    def let_go(self, handle: int) -> None:
+        self.foreign.pop(handle, None)
+        self.shares.pop(handle, None)
+
+    def hold_transaction(self, seconds: float) -> None:
+        """Another client runs a transaction for `seconds`."""
+        self.locked_until = time.monotonic() + seconds
+
+    def wait_for_lock(self) -> None:
+        while time.monotonic() < self.locked_until:
+            time.sleep(0.01)
+
+    def restart(self, error: int | None = None) -> None:
+        """pcscd restarts: every context and handle it knew is gone, and the client library's
+        calls on them fail as the closed socket does."""
+        self.dead_error = error or self.SCARD_F_COMM_ERROR
+        self.dead_contexts |= self.live
+        self.live.clear()
+        for handle in list(self.handles):
+            self.shares.pop(handle, None)
+        self.dead_handles = set(self.handles)
+
+    def context_error(self, context):
+        """The error a call on `context` gets, or None."""
+        if context in self.dead_contexts:
+            return self.dead_error
+        if context not in self.live:
+            return self.SCARD_E_INVALID_HANDLE
+        return None
+
+    def unplug(self) -> FakeCard:
+        """The reader goes away; its card is returned for plug."""
+        name = next(iter(self.cards))
+        card = self.cards.pop(name)
+        for handle, reader in list(self.handles.items()) + list(self.foreign.items()):
+            if reader == name:
+                self.shares.pop(handle, None)
+                self.gone_handles.add(handle)
+        return card
+
+    def plug(self, card: FakeCard, name: str = "tinyTouch 01 00") -> None:
+        self.cards[name] = card
+
+    def handle_error(self, handle):
+        """The error a call on `handle` gets, or None."""
+        if handle in self.dead_handles:
+            return self.dead_error
+        if handle not in self.handles:
+            return self.SCARD_E_INVALID_HANDLE
+        if handle in self.gone_handles or self.handles[handle] not in self.cards:
+            return self.SCARD_E_INVALID_VALUE
+        return None
+
     def SCardEstablishContext(self, scope):
         self.calls.append("establish")
+        self.establish_times.append(time.monotonic())
+        if self.refuse_contexts > 0:
+            self.refuse_contexts -= 1
+            return self.refusal, 0
         self.contexts += 1
-        return self.SCARD_S_SUCCESS, 1
+        self.next_context += 1
+        self.live.add(self.next_context)
+        return self.SCARD_S_SUCCESS, self.next_context
 
     def SCardReleaseContext(self, context):
         self.calls.append("release")
         self.released += 1
-        return self.SCARD_S_SUCCESS
+        error = self.context_error(context)
+        self.live.discard(context)  # the client library forgets it either way
+        self.dead_contexts.discard(context)
+        return error or self.SCARD_S_SUCCESS
 
     def SCardListReaders(self, context, groups):
         self.calls.append("list")
+        if self.context_error(context):
+            return self.context_error(context), []
         if self.hidden_polls > 0 or not self.cards:
             return self.SCARD_E_NO_READERS_AVAILABLE, []
         return self.SCARD_S_SUCCESS, ["Other Reader 00 00"] + list(self.cards)
@@ -366,11 +483,26 @@ class FakeScard:
 
     def SCardConnect(self, context, reader, share, protocols):
         self.calls.append("connect")
+        self.connect_times.append(time.monotonic())
+        if self.context_error(context):
+            return self.context_error(context), 0, 0
         if reader not in self.cards:
             return self.SCARD_E_UNKNOWN_READER, 0, 0
-        assert share == self.SCARD_SHARE_SHARED
+        assert share in (self.SCARD_SHARE_SHARED, self.SCARD_SHARE_EXCLUSIVE)
+        if self.refuse_connects > 0:
+            self.refuse_connects -= 1
+            return self.SCARD_W_SECURITY_VIOLATION, 0, 0
+        others = [self.shares[h] for h, name in list(self.handles.items()) + list(self.foreign.items())
+                  if name == reader and h in self.shares]
+        if self.SCARD_SHARE_EXCLUSIVE in others:
+            return self.SCARD_E_SHARING_VIOLATION, 0, 0
+        self.wait_for_lock()  # pcscd waits for another client's transaction to end
+        if others and share == self.SCARD_SHARE_EXCLUSIVE:
+            return self.SCARD_E_SHARING_VIOLATION, 0, 0
         self.next_handle += 1
         self.handles[self.next_handle] = reader
+        self.shares[self.next_handle] = share
+        self.connects.append((reader, share))
         return self.SCARD_S_SUCCESS, self.next_handle, self.SCARD_PROTOCOL_T1
 
     def SCardReconnect(self, handle, share, protocols, initialization):
@@ -379,16 +511,28 @@ class FakeScard:
         assert initialization == self.SCARD_LEAVE_CARD
         return self.SCARD_S_SUCCESS, self.SCARD_PROTOCOL_T1
 
+    def SCardStatus(self, handle):
+        self.calls.append("status")
+        error = self.handle_error(handle)
+        if error:
+            return error, "", 0, 0, []
+        return self.SCARD_S_SUCCESS, self.handles[handle], 0x34, self.SCARD_PROTOCOL_T1, []
+
     def SCardDisconnect(self, handle, disposition):
         self.calls.append("disconnect")
+        error = self.handle_error(handle)
         self.handles.pop(handle, None)
-        return self.SCARD_S_SUCCESS
+        self.shares.pop(handle, None)
+        self.in_transaction.discard(handle)
+        self.dead_handles.discard(handle)
+        self.gone_handles.discard(handle)
+        return error or self.SCARD_S_SUCCESS
 
     def SCardBeginTransaction(self, handle):
         self.calls.append("begin")
-        if self.busy_begins > 0:
-            self.busy_begins -= 1
-            return self.SCARD_E_SHARING_VIOLATION
+        if self.handle_error(handle):
+            return self.handle_error(handle)
+        self.wait_for_lock()  # the client library polls until the other transaction ends
         self.in_transaction.add(handle)
         return self.SCARD_S_SUCCESS
 
@@ -396,7 +540,7 @@ class FakeScard:
         self.calls.append("end")
         assert disposition == self.SCARD_LEAVE_CARD
         self.in_transaction.discard(handle)
-        return self.SCARD_S_SUCCESS
+        return self.handle_error(handle) or self.SCARD_S_SUCCESS
 
     def SCardTransmit(self, handle, protocol, apdu):
         self.transmits += 1
@@ -412,5 +556,9 @@ class FakeScard:
             return self.SCARD_W_RESET_CARD, []
         if self.removed_at is not None and number >= self.removed_at:
             return self.SCARD_W_REMOVED_CARD, []
+        if self.handle_error(handle):
+            return self.handle_error(handle), []
+        if apdu[1] == 0x87 and time.monotonic() < self.failing_challenges_until:
+            return self.SCARD_W_UNRESPONSIVE_CARD, []
         with self.lock:
             return self.SCARD_S_SUCCESS, list(self.cards[self.handles[handle]].process(bytes(apdu)))

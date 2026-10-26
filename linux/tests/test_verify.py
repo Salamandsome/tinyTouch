@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -94,13 +95,14 @@ class Fixture(unittest.TestCase):
         self.scard = FakeScard()
         self.card = self.scard.card
         self.logs = []
+        self.alarms = []  # in-process, the watchdog only records: no real alarm in the runner
         self.parent = os.getppid()
         patches = mock.patch.multiple(
             tp, SYS_ROOT=self.sys, KEY_DIR=self.keys, TRUSTED_ROOT=self.root,
             TRUSTED_UID=os.getuid(), BACKUP_ROOT=self.root / "var" / "lib" / "tinytouch" / "backup",
-            PROC=self.proc, POLL=0.01, READER_WAIT=0.3, scard=self.scard, systemd=self.systemd,
-            write_log=self.capture_log,
-            getppid=lambda: self.parent)
+            PROC=self.proc, POLL=0.01, READER_WAIT=0.3, ABSENT_POLL=0.02, BACKOFF=(0.02, 0.16),
+            BAD_PAUSE=0.05, scard=self.scard, systemd=self.systemd, write_log=self.capture_log,
+            alarm=self.alarms.append, getppid=lambda: self.parent)
         patches.start()
         self.addCleanup(patches.stop)
         self.env = {"PAM_TYPE": "auth", "PAM_USER": USER, "PAM_SERVICE": "tinytouch-test"}
@@ -220,6 +222,13 @@ class VerifyTest(Fixture):
         self.assertLess(self.elapsed, 1.0)
         self.assertEqual(self.out, "")
 
+    def test_pcscd_going_away_while_looking_is_absent_at_once(self):
+        self.scard.SCardListReaders = lambda context, groups: (self.scard.SCARD_E_NO_SERVICE, [])
+        self.assertEqual(self.run_main("--timeout", "5"), 2)
+        self.assertLess(self.elapsed, 0.1)
+        self.assertIn("result=absent reason=pcscd", self.results()[-1])
+        self.assert_card_left_clean()
+
     def test_cold_pcscd_reader_shows_late(self):
         self.scard.hidden_polls = 5
         self.card.on_ga[2] = "touch"
@@ -333,18 +342,18 @@ class VerifyTest(Fixture):
         self.assertEqual(len(set(self.card.blocks)), 4)
 
     def test_retry_before_any_refusal_is_not_a_refusal(self):
-        # A stale window, then a sharing violation on the first challenge: the stale signature
-        # that follows must still be discarded.
+        # A stale window, then a card reset on the first challenge (a Retry): the stale
+        # signature that follows, after reconnecting, must still be discarded.
         self.card.touch()
         real = tp.find_card
 
-        def found_then_busy(*args):
+        def found_then_reset(*args):
             found = real(*args)
-            self.scard.busy_begins = 1
+            self.scard.reset_at.add(self.scard.transmits + 1)
             return found
-        with mock.patch.object(tp, "find_card", found_then_busy):
+        with mock.patch.object(tp, "find_card", found_then_reset):
             self.assertEqual(self.run_main("--timeout", "0.5"), 1)
-        self.assertEqual(self.scard.busy_begins, 0)
+        self.assertEqual(self.scard.reconnects, 1)
         self.assertEqual(self.card.results[0], 0x9000)  # the stale window signed, and was ignored
         self.assertIn("reason=timeout", self.results()[-1])
 
@@ -376,15 +385,17 @@ class VerifyTest(Fixture):
         self.assertEqual(self.scard.reconnects, 1)
         self.assert_card_left_clean()
 
-    def test_sharing_violation_keeps_polling(self):
-        self.card.on_ga[1] = lambda card: setattr(self.scard, "busy_begins", 3)
+    def test_another_clients_transaction_is_waited_for(self):
+        self.card.on_ga[1] = lambda card: self.scard.hold_transaction(0.2)
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual(self.scard.busy_begins, 0)
+        self.assertGreaterEqual(self.elapsed, 0.2)
 
-    def test_sharing_violation_until_the_deadline(self):
-        self.card.on_ga[1] = lambda card: setattr(self.scard, "busy_begins", 10 ** 6)
+    def test_a_transaction_held_past_the_deadline_ends_the_wait_after_it(self):
+        self.card.on_ga[1] = lambda card: self.scard.hold_transaction(0.5)
         self.assertEqual(self.run_main("--timeout", "0.3"), 1)
+        self.assertGreaterEqual(self.elapsed, 0.5)
+        self.assertIn("reason=timeout", self.results()[-1])
 
     def test_card_removed_while_waiting(self):
         self.card.on_ga[2] = lambda card: setattr(self.scard, "removed_at",
@@ -433,6 +444,363 @@ class VerifyTest(Fixture):
         with mock.patch.object(tp, "getppid", parent):
             self.assertEqual(self.run_main("--timeout", "0"), 1)
         self.assertGreater(self.card.ga_count, 10)
+
+
+EXCLUSIVE = FakeScard.SCARD_SHARE_EXCLUSIVE
+RESIDENT_PROMPT = "Touch tinyTouch to approve tinytouch-test."
+
+
+def forged(reply):
+    return reply[:-1] + bytes([reply[-1] ^ 1])
+
+
+class ResidentTest(Fixture):
+    """--timeout 0, the lock screen's listener: it outlasts absence, removal, resets, pcscd
+    restarts and refusals, holds the card exclusively, and ends only on 0, 3, 4 or PAM gone."""
+
+    def setUp(self):
+        super().setUp()
+        self.enrol_keys(self.card.key)
+        self.usb = self.sys / "bus" / "usb" / "devices" / "1-4"
+
+    def listen(self):
+        return self.run_main("--timeout", "0")
+
+    def leave_after(self, seconds):
+        """PAM goes away `seconds` from now; returns the patch (stop it to bring PAM back)."""
+        until = time.monotonic() + seconds
+        patch = mock.patch.object(tp, "getppid",
+                                  lambda: self.parent if time.monotonic() < until else 1)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return patch
+
+    def later(self, seconds, action):
+        timer = threading.Timer(seconds, action)
+        timer.start()
+        self.addCleanup(timer.cancel)
+
+    def unplug(self) -> FakeCard:
+        """The device leaves the USB bus: sysfs, then pcscd, lose it."""
+        shutil.rmtree(self.usb)
+        return self.scard.unplug()
+
+    def plug(self, card, name="tinyTouch 01 00"):
+        self.scard.plug(card, name)
+        self.add_usb("1-4", "303a", "4001", "tinyTouch", "tinyTouch")
+
+    def kinds(self):
+        names = {value: kind for kind, value in tp.MESSAGE_IDS.items()}
+        return [names[e["MESSAGE_ID"]] for e in self.entries()]
+
+    def test_touch_is_verified_with_the_card_held_exclusively(self):
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertEqual(self.out, RESIDENT_PROMPT + "\n")
+        self.assertEqual(self.scard.connects, [("tinyTouch 00 00", EXCLUSIVE)])
+        self.assertEqual(self.kinds(), ["waiting", "result"])
+        self.assertEqual(self.entries("waiting")[0]["TINYTOUCH_MODE"], "resident")
+        self.assertIn("result=ok reason=verified", self.results()[-1])
+        self.assert_card_left_clean()
+
+    def test_alarm_is_rearmed_on_every_loop(self):
+        self.card.on_ga[30] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertGreaterEqual(len(self.alarms), 30)
+        self.assertEqual(set(self.alarms), {tp.HEARTBEAT})
+        shutil.rmtree(self.usb)  # and while the device is away
+        self.alarms.clear()
+        self.leave_after(0.3)
+        self.assertEqual(self.listen(), 1)
+        self.assertGreaterEqual(len(self.alarms), 8)
+        self.assertEqual(set(self.alarms), {tp.HEARTBEAT})
+
+    def test_absent_device_is_waited_for_with_sysfs_alone(self):
+        card = self.unplug()
+        calls_when_plugged = []
+
+        def plug():
+            calls_when_plugged.append(list(self.scard.calls))
+            self.plug(card, "tinyTouch 00 00")
+        self.later(0.25, plug)
+        card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertGreaterEqual(self.elapsed, 0.25)
+        self.assertEqual(calls_when_plugged, [[]])  # no pcscd context while it was away
+        self.assertEqual(self.kinds(), ["waiting", "result"])
+
+    def test_unplug_and_replug_under_a_new_name(self):
+        def pull(card):
+            gone = self.unplug()
+            self.later(0.15, lambda: self.plug(gone, "tinyTouch 01 00"))
+        self.card.on_ga[3] = pull
+        self.card.on_ga[5] = "touch"  # the second listening's second challenge
+        self.assertEqual(self.listen(), 0)
+        self.assertEqual(self.scard.connects, [("tinyTouch 00 00", EXCLUSIVE),
+                                               ("tinyTouch 01 00", EXCLUSIVE)])
+        self.assertEqual(self.kinds(), ["waiting", "paused", "waiting", "result"])
+        self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], "absent")
+        self.assertEqual(self.scard.contexts, 2)  # the first was released while away
+        self.assertEqual(self.out, (RESIDENT_PROMPT + "\n") * 2)
+        self.assert_card_left_clean()
+
+    def test_card_errors_drop_the_handle_and_list_again(self):
+        for name, error in (("reset", "reset_at"), ("removed", "removed_at")):
+            with self.subTest(name):
+                self.scard.connects.clear()
+                self.systemd.journal.clear()
+                self.scard.removed_at = None
+                self.card.window = None
+                start = self.card.ga_count
+
+                def fail(card, error=error):
+                    if error == "reset_at":
+                        self.scard.reset_at.add(self.scard.transmits + 1)
+                    else:  # only the handle: sysfs never saw the device go
+                        self.scard.removed_at = self.scard.transmits + 1
+                        self.later(0.05, lambda: setattr(self.scard, "removed_at", None))
+                self.card.on_ga = {start + 2: fail, start + 4: "touch"}
+                self.assertEqual(self.listen(), 0)
+                self.assertEqual(self.scard.reconnects, 0)
+                self.assertGreaterEqual(len(self.scard.connects), 2)  # removed: until it answers
+                self.assertEqual({share for _, share in self.scard.connects}, {EXCLUSIVE})
+                self.assertEqual(self.kinds(), ["waiting", "paused", "waiting", "result"])
+                self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], "removed")
+                self.assert_card_left_clean()
+
+    def test_a_bad_reply_while_connecting_is_not_another_key(self):
+        # Right after a resume the card may answer outside what the firmware sends: that is
+        # tried again, not taken for another user's key (exit 3).
+        for knob in ("select_failures", "garbled_certs"):
+            with self.subTest(knob):
+                self.systemd.journal.clear()
+                self.card.window = None
+                setattr(self.card, knob, 3)
+                self.card.on_ga = {self.card.ga_count + 2: "touch"}
+                self.assertEqual(self.listen(), 0)
+                self.assertEqual(getattr(self.card, knob), 0)
+                self.assertEqual(self.kinds(), ["waiting", "result"])
+                self.assert_card_left_clean()
+
+    def test_no_certificate_is_another_key(self):
+        self.card.cert = b""
+        self.assertEqual(self.listen(), 3)
+        self.assertIn("reason=other_key", self.results()[-1])
+
+    def test_a_card_failing_its_challenges_is_backed_off(self):
+        self.scard.failing_challenges_until = time.monotonic() + 0.6
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        during = [t for t in self.scard.connect_times if t < self.scard.failing_challenges_until]
+        self.assertTrue(3 <= len(during) <= 10, len(during))  # not a spin
+        gaps = [b - a for a, b in zip(during, during[1:])]
+        for gap, want in zip(gaps, [min(tp.BACKOFF[0] * 2 ** n, tp.BACKOFF[1]) for n in range(9)]):
+            self.assertGreaterEqual(gap, want * 0.95, gaps)
+
+    def test_another_client_holding_the_card_is_told_once(self):
+        other = self.scard.hold("tinyTouch 00 00", FakeScard.SCARD_SHARE_SHARED)
+        self.later(0.6, lambda: self.scard.let_go(other))
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertEqual(self.kinds(), ["paused", "waiting", "result"])
+        self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], "busy")
+
+    def test_pcscd_restart_makes_a_new_context(self):
+        # The closed socket fails reads with SCARD_F_COMM_ERROR and writes with
+        # SCARD_E_NO_SERVICE (winscard_msg.c).
+        for error in (FakeScard.SCARD_F_COMM_ERROR, FakeScard.SCARD_E_NO_SERVICE):
+            with self.subTest(error=hex(error)):
+                self.scard.contexts = self.scard.released = 0
+                self.systemd.journal.clear()
+                self.card.window = None
+                start = self.card.ga_count
+                self.card.on_ga = {start + 2: lambda card, e=error: self.scard.restart(e),
+                                   start + 4: "touch"}
+                self.assertEqual(self.listen(), 0)
+                self.assertEqual(self.scard.contexts, 2)
+                self.assertEqual(self.kinds(), ["waiting", "paused", "waiting", "result"])
+                self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], "pcscd")
+                self.assert_card_left_clean()
+
+    def assert_doubling(self, times, refusals):
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        wanted = [min(tp.BACKOFF[0] * 2 ** n, tp.BACKOFF[1]) for n in range(refusals)]
+        self.assertEqual(len(gaps), refusals)
+        for gap, want in zip(gaps, wanted):
+            self.assertGreaterEqual(gap, want * 0.95, (gaps, wanted))
+            self.assertLess(gap, want + 0.1, (gaps, wanted))
+
+    def test_refused_context_is_retried_with_a_doubling_back_off(self):
+        self.scard.refuse_contexts = 6
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assert_doubling(self.scard.establish_times, 6)
+
+    def test_refused_connection_is_retried_with_a_doubling_back_off(self):
+        self.scard.refuse_connects = 4
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assert_doubling(self.scard.connect_times, 4)
+        self.assertEqual(self.scard.contexts, 1)
+
+    def test_back_off_starts_again_when_the_device_returns(self):
+        self.scard.refuse_contexts = 4
+        real = self.scard.SCardEstablishContext
+
+        def establish(scope):
+            if len(self.scard.establish_times) == 3:  # backing off 0.16 s by now
+                shutil.rmtree(self.usb)
+                self.later(0.05, lambda: self.add_usb("1-4", "303a", "4001", "tinyTouch",
+                                                      "tinyTouch"))
+            return real(scope)
+        self.scard.SCardEstablishContext = establish
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        times = self.scard.establish_times
+        self.assertEqual(len(times), 5)
+        self.assertLess(times[4] - times[3], tp.BACKOFF[0] + 0.05)
+
+    def test_waits_for_another_wait_holding_the_card(self):
+        other = self.scard.hold("tinyTouch 00 00", FakeScard.SCARD_SHARE_SHARED)
+        self.later(0.2, lambda: self.scard.let_go(other))
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertGreaterEqual(self.elapsed, 0.2)
+        self.assertEqual(self.scard.connects, [("tinyTouch 00 00", EXCLUSIVE)])
+
+    def test_other_waits_find_the_card_busy(self):
+        self.scard.hold("tinyTouch 00 00", EXCLUSIVE)  # the lock screen, listening
+        self.assertEqual(self.run_main("--timeout", "10"), 2)
+        self.assertLess(self.elapsed, tp.READER_WAIT + 0.2)
+        self.assertEqual(self.out, "")
+        self.assertIn("result=absent reason=busy", self.results()[-1])
+
+    def test_ends_only_on_a_touch_no_key_config_or_pam_gone(self):
+        with self.subTest("away until PAM goes"):
+            shutil.rmtree(self.usb)
+            pam = self.leave_after(0.3)
+            self.assertEqual(self.listen(), 1)
+            self.assertGreaterEqual(self.elapsed, 0.3)
+            self.assertEqual(self.scard.calls, [])
+            self.assertIn("reason=parent_gone", self.results()[-1])
+            pam.stop()
+        self.add_usb("1-4", "303a", "4001", "tinyTouch", "tinyTouch")
+        with self.subTest("another key"):
+            self.enrol_keys(shared_key(1))
+            self.assertEqual(self.listen(), 3)
+            self.assertLess(self.elapsed, 1.0)
+            self.assertIn("reason=other_key", self.results()[-1])
+        with self.subTest("no key file"):
+            (self.keys / f"{USER}.pem").unlink()
+            self.assertEqual(self.listen(), 3)
+            self.assertLess(self.elapsed, 0.05)
+        with self.subTest("unsafe key file"):
+            self.enrol_keys(self.card.key, mode=0o666)
+            self.assertEqual(self.listen(), 4)
+            self.assertLess(self.elapsed, 0.05)
+
+    def bad_then_touch(self, setup, reason):
+        self.card.on_ga[2] = setup
+        self.card.on_ga[6] = lambda card: (setattr(card, "tamper", None), card.touch())
+        self.assertEqual(self.listen(), 0)
+        refused = self.entries("refused")
+        self.assertEqual([e["TINYTOUCH_REASON"] for e in refused], [reason])
+        self.assertEqual(refused[0]["PRIORITY"], str(tp.syslog.LOG_ERR))
+        self.assertEqual(self.kinds(), ["waiting", "refused", "result"])
+
+    def test_a_forged_signature_is_refused_and_listening_goes_on(self):
+        self.bad_then_touch(lambda card: (setattr(card, "tamper", forged), card.touch()),
+                            "bad_signature")
+
+    def test_a_malformed_reply_is_refused_and_listening_goes_on(self):
+        self.bad_then_touch(lambda card: (setattr(card, "tamper", lambda r: r[:200]), card.touch()),
+                            "malformed")
+
+    def test_an_exhausted_auth_window_is_refused_and_listening_goes_on(self):
+        def auth_with_one_left(card):
+            card.auth()
+            card.window.operations = 1
+        self.bad_then_touch(auth_with_one_left, "window_kind")
+
+    def test_bad_signatures_back_off_then_stop_challenges(self):
+        touched, held = [], []
+
+        def touch_forged(card):
+            touched.append((time.monotonic(), len(self.alarms)))
+            card.tamper = forged
+            card.touch()
+        for n in range(tp.BAD_CAP + 1):
+            self.card.on_ga[2 + 4 * n] = touch_forged  # each bad one costs 3 GAs, then a refusal
+        self.leave_after(1.0)
+        self.later(0.8, lambda: held.append(dict(self.scard.shares)))
+        self.assertEqual(self.listen(), 1)
+        self.assertEqual(len(touched), tp.BAD_CAP)  # nothing challenged after the cap
+        self.assertEqual(self.card.ga_count, 4 * tp.BAD_CAP)
+        gaps = [b[0] - a[0] for a, b in zip(touched, touched[1:])]
+        self.assertTrue(all(gap >= tp.BAD_PAUSE for gap in gaps), gaps)
+        self.assertEqual([e["TINYTOUCH_REASON"] for e in self.entries("refused")],
+                         ["bad_signature"] * tp.BAD_CAP)
+        self.assertEqual(len(self.entries("capped")), 1)
+        self.assertGreater(len(self.alarms), touched[-1][1] + 10)  # still re-armed when capped
+        self.assertEqual(list(held[0].values()), [EXCLUSIVE])  # the card stays held
+        self.assertIn("reason=parent_gone", self.results()[-1])
+        self.assert_card_left_clean()
+
+    def test_a_capped_listener_keeps_the_card_through_replugs(self):
+        held, capped_at = [], []
+        shares = lambda: sorted(self.scard.shares.values())  # noqa: E731
+
+        def replug(name, sysfs):
+            gone = self.unplug() if sysfs else self.scard.unplug()
+            if sysfs:
+                self.later(0.15, lambda: self.plug(gone, name))
+            else:  # re-enumerated under the same name, faster than sysfs is looked at
+                self.scard.plug(gone, name)
+
+        def touch_forged(card):
+            card.tamper = forged
+            card.touch()
+            if card.ga_count == 2 + 4 * (tp.BAD_CAP - 1):  # the last one before the cap
+                capped_at.append(card.ga_count + 2)
+                self.later(0.3, lambda: replug("tinyTouch 01 00", sysfs=True))
+                self.later(0.8, lambda: held.append(shares()))
+                self.later(0.9, lambda: replug("tinyTouch 01 00", sysfs=False))
+                self.later(1.3, lambda: held.append(shares()))
+        for n in range(tp.BAD_CAP):
+            self.card.on_ga[2 + 4 * n] = touch_forged
+        self.leave_after(2.2)
+        self.assertEqual(self.listen(), 1)
+        self.assertEqual(self.card.ga_count, capped_at[0])  # not one challenge after the cap
+        self.assertEqual(self.scard.connects, [("tinyTouch 00 00", EXCLUSIVE),
+                                               ("tinyTouch 01 00", EXCLUSIVE),
+                                               ("tinyTouch 01 00", EXCLUSIVE)])
+        self.assertEqual(held, [[EXCLUSIVE], [EXCLUSIVE]])  # each new reader held at once
+        self.assertEqual(self.kinds()[-3:], ["refused", "capped", "result"])
+        self.assertIn("reason=parent_gone", self.results()[-1])
+        self.assert_card_left_clean()
+
+    def test_stale_window_rule_holds_for_each_listening(self):
+        def pull(card):
+            gone = self.unplug()
+
+            def back():
+                gone.touch()  # a touch while the device was away: spent
+                self.plug(gone, "tinyTouch 01 00")
+            self.later(0.1, back)
+        self.card.on_ga[3] = pull
+        self.card.on_ga[6] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertEqual(self.card.results[3], 0x9000)  # the stale window, discarded
+        self.assertEqual(self.out, RESIDENT_PROMPT + "\nAn earlier touch was ignored. "
+                         + RESIDENT_PROMPT + "\n")
+        self.assertIn("stale_window", self.kinds())
+
+    def test_a_drained_auth_window_is_noted_once_per_listening(self):
+        self.card.auth()  # eight stale signatures before the first refusal
+        self.card.on_ga[10] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertEqual(self.card.results[:9], [0x9000] * 8 + [0x6982])
+        self.assertEqual(self.kinds(), ["stale_window", "waiting", "result"])
 
 
 class RequestTest(Fixture):
@@ -813,6 +1181,9 @@ class SourceTest(unittest.TestCase):
                    "smartcard"}
         self.assertLessEqual(modules, allowed)
 
+    def test_other_waits_give_up_on_a_busy_card_within_2_s(self):
+        self.assertLessEqual(tp.READER_WAIT, 2.0)  # step 5 item 10
+
     def test_checks_cover_status_check(self):
         import tinytouch
         self.assertLessEqual(set(tinytouch.CHECKS), set(tp.DEVICE_CHECKS))
@@ -971,6 +1342,7 @@ card = scard.card
 for name in ("SYS_ROOT", "KEY_DIR", "TRUSTED_ROOT"):
     setattr(tp, name, Path(config[name]))
 tp.TRUSTED_UID, tp.POLL, tp.scard = os.getuid(), 0.02, scard
+tp.HEARTBEAT = config.get("HEARTBEAT", tp.HEARTBEAT)
 tp.systemd = fake_libs.FakeSystemd()
 tp.write_log = lambda priority, line: None
 event = config.get("event")
@@ -994,6 +1366,12 @@ elif event == "hang":
             Path(config["marker"]).write_text("stuck")  # the test waits for this
         return transmit(handle, protocol, apdu)
     scard.SCardTransmit = marked
+elif event == "listening":  # a marker once listening has gone on for a while, then a hang
+    def mark(c):
+        Path(config["marker"]).write_text("listening")
+    card.on_ga[config["mark_at"]] = mark
+    if config.get("hang_at"):
+        card.on_ga[config["hang_at"]] = lambda c: setattr(scard, "hang_at", scard.transmits + 1)
 sys.exit(tp.main(config["argv"], env, guarded=True))
 """
 
@@ -1007,12 +1385,82 @@ class ProcessTest(Fixture):
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption()))
 
-    def driver(self, argv, event=None, env=None):
+    def driver(self, argv, event=None, env=None, **extra):
         self.marker = self.tmp / "stuck"
         config = {"path": [str(TESTS), str(LINUX)], "key": str(self.key_file), "argv": argv,
                   "event": event, "marker": str(self.marker), "SYS_ROOT": str(self.sys),
-                  "KEY_DIR": str(self.keys), "TRUSTED_ROOT": str(self.root)}
+                  "KEY_DIR": str(self.keys), "TRUSTED_ROOT": str(self.root), **extra}
         return [sys.executable, "-c", DRIVER, json.dumps(config)], child_env(env or self.env)
+
+    def wait_for_marker(self, seconds=10):
+        deadline = time.monotonic() + seconds
+        while not self.marker.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
+    def test_resident_listener_is_not_dumpable(self):
+        command, env = self.driver(["--timeout", "0"], event="listening", mark_at=3)
+        process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        try:
+            self.wait_for_marker()
+            # Not dumpable: the kernel hands its /proc files to root, so no process of the
+            # user can read its memory or attach to it.
+            self.assertEqual(os.stat(f"/proc/{process.pid}/environ").st_uid, 0)
+            with self.assertRaises(PermissionError):
+                open(f"/proc/{process.pid}/mem", "rb").close()
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+        command, env = self.driver(["--timeout", "5"], event="listening", mark_at=3)
+        process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL)
+        try:
+            self.marker.unlink()
+            self.wait_for_marker()
+            self.assertEqual(os.stat(f"/proc/{process.pid}/environ").st_uid, os.getuid())
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+    def test_resident_watchdog_is_rearmed_then_kills_a_hang(self):
+        # A one-second heartbeat: listening for well over a second proves it is re-armed; the
+        # hang in the smart-card call is then killed within about a second.
+        command, env = self.driver(["--timeout", "0"], event="listening", HEARTBEAT=1,
+                                   mark_at=60, hang_at=61)
+        started = time.monotonic()
+        process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE)
+        self.wait_for_marker()
+        listened = time.monotonic() - started
+        process.wait(timeout=30)
+        self.assertEqual(process.returncode, -signal.SIGALRM)
+        self.assertGreater(listened, 1.2)
+        self.assertLess(time.monotonic() - started - listened, 3.0)
+        self.assertEqual(process.stderr.read(), b"")
+        process.stderr.close()
+
+    def test_resident_listener_ends_with_its_parent(self):
+        command, env = self.driver(["--timeout", "0"], event="listening", mark_at=3)
+        middle = subprocess.Popen(
+            [sys.executable, "-c", "import subprocess, sys\n"
+             "p = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL)\n"
+             "print(p.pid, flush=True)\np.wait()\n"] + command,
+            env=env, stdout=subprocess.PIPE)
+        child = int(middle.stdout.readline())
+        middle.stdout.close()
+        self.wait_for_marker()
+        middle.kill()
+        middle.wait()
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            self.assertLess(time.monotonic(), deadline, "the listener outlived its parent")
+            time.sleep(0.02)
 
     def test_nothing_reaches_stderr(self):
         command, env = self.driver(["--timeout", "5"], event="stderr")

@@ -87,10 +87,17 @@ READER_WAIT = 2.0  # pcscd runs --auto-exit, so it often starts cold for this ca
 DEFAULT_TIMEOUT = 10.0  # seconds, when the PAM line gives no --timeout
 WATCHDOG_MARGIN = 5  # seconds the watchdog allows past the wait before it kills the verifier
 ENROL_TIMEOUT = 30.0
+# --timeout 0, resident: listening until PAM goes away (the lock screen).
+ABSENT_POLL = 0.5  # seconds between looks at sysfs while the device is away (2 Hz)
+BACKOFF = (0.5, 10.0)  # a refused context or connection is retried after this, doubling
+BAD_PAUSE = 2.0  # seconds before the next challenge after a bad signature
+BAD_CAP = 5  # bad signatures in one run, after which it sends no more challenges
+HEARTBEAT = 30  # seconds of the watchdog alarm, re-armed on every loop
 scard = None  # smartcard.scard, imported once the environment is empty
 systemd = None  # Systemd, loaded on first use
 geteuid = os.geteuid
 getppid = os.getppid
+alarm = signal.alarm
 
 VENDOR, PRODUCT, NAME = "303a", "4001", "tinyTouch"  # as tinytouch_serial.find_ports
 USER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
@@ -109,7 +116,7 @@ MAX_GET_RESPONSE = 8
 CERT_LIMIT, SIGNED_LIMIT = 4096, 512
 KEY_FILE_LIMIT = 65536
 PEM_BLOCK = re.compile(rb"-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----")
-PR_SET_PDEATHSIG = 1
+PR_SET_PDEATHSIG, PR_SET_DUMPABLE = 1, 4
 
 # What the user is shown (pam_exec passes each line to the application).
 PROMPT = "Touch tinyTouch to approve {label}."
@@ -135,7 +142,16 @@ class Retry(Exception):
 
 
 class Gone(Exception):
-    """pcscd or the card went away."""
+    """pcscd or the card went away: for a card handle, the card was removed, reset or does not
+    answer, or the reader is unknown."""
+
+
+class ContextLost(Gone):
+    """The pcscd context is no good any more (pcscd stopped or restarted)."""
+
+
+class Refused(Gone):
+    """pcscd refused a context or a connection (its polkit check: an inactive session)."""
 
 
 class Malformed(Exception):
@@ -154,7 +170,10 @@ class NotFound(Exception):
 # text), the event's key=value line as MESSAGE and each value as a TINYTOUCH_<KEY> field; the
 # syslog line alone if the journal cannot be reached. Never the nonce, the signature or a key.
 MESSAGE_IDS = {
-    "waiting": "1ec68ffaa9ba47968cdeb372a343db0a",  # the prompt is shown
+    "waiting": "1ec68ffaa9ba47968cdeb372a343db0a",  # the prompt is shown; resident: listening
+    "paused": "2b2a629d3f42442ab45e63dbd124e147",  # resident: listening stopped until it can resume
+    "refused": "5bafb9f797004f2d8f1c2e42d4c6b315",  # resident: a touch refused, listening goes on
+    "capped": "0232df50600947b4909320165b054f26",  # resident: too many bad signatures, no more
     "result": "fb7baa3bb7584ab9b96b41f482e4c30e",  # the run's outcome
     "stale_window": "ac9fe554729a4fbd9322c3faaadaeebc",  # a touch made before the prompt
     "paired": "7284f71682d54774a563af5e3ca2cee5",  # pairing wrote a key file
@@ -204,19 +223,25 @@ def on_term(signum, frame) -> None:
     raise ParentGone()
 
 
-def guard(timeout: float) -> None:
+def guard(timeout: float, resident: bool = False) -> None:
     """Make sure the verifier can never hold PAM up. Signal dispositions and masks survive
     exec, so SIGALRM is reset and unblocked before the kernel-enforced `alarm`, which kills a
-    verifier stuck inside the smart-card library. PAM's death delivers SIGTERM, which unwinds
-    through the `finally` blocks (so the tty's echo comes back); an orphan would otherwise take
-    the user's next touch."""
+    verifier stuck inside the smart-card library (resident: the HEARTBEAT, which the listener
+    re-arms on every loop). PAM's death delivers SIGTERM, which unwinds through the `finally`
+    blocks (so the tty's echo comes back); an orphan would otherwise take the user's next
+    touch. A resident listener first stops being dumpable, as kscreenlocker's worker does, so
+    no other process of the user can attach to it and force a result."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if resident:
+        libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
     parent = getppid()
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.signal(signal.SIGTERM, on_term)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM, signal.SIGTERM})
-    if timeout:
-        signal.alarm(math.ceil(timeout) + WATCHDOG_MARGIN)
-    libc = ctypes.CDLL(None, use_errno=True)
+    if resident:
+        alarm(HEARTBEAT)
+    elif timeout:
+        alarm(math.ceil(timeout) + WATCHDOG_MARGIN)
     libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
     if getppid() != parent or parent == 1:  # it died before prctl took effect
         raise ParentGone()
@@ -491,29 +516,48 @@ def challenge_block(nonce: bytes) -> bytes:
     return b"\x00\x01" + b"\xff" * (256 - 3 - len(digest_info)) + b"\x00" + digest_info
 
 
-class Card:
-    """One tinyTouch reader in shared mode. Every exchange runs inside a transaction: the
-    firmware's chaining and GET RESPONSE buffers are global, so no other client may interleave."""
+def context_lost(rc: int) -> bool:
+    return rc in (scard.SCARD_E_NO_SERVICE, scard.SCARD_E_SERVICE_STOPPED,
+                  scard.SCARD_E_INVALID_HANDLE, scard.SCARD_F_COMM_ERROR)
 
-    def __init__(self, context: int, reader: str):
+
+def failure(rc: int) -> Gone:
+    if context_lost(rc):
+        return ContextLost(rc)
+    if rc == scard.SCARD_W_SECURITY_VIOLATION:
+        return Refused(rc)
+    return Gone(rc)
+
+
+class Card:
+    """One tinyTouch reader, shared or (resident) exclusive. Every exchange runs inside a
+    transaction: the firmware's chaining and GET RESPONSE buffers are global, so no other client
+    may interleave. A shared card reconnects after a reset; an exclusive one reports it as Gone,
+    and the listener lists the readers again."""
+
+    def __init__(self, context: int, reader: str, exclusive: bool = False):
         self.reader = reader
         self.handle = None
         self.reset = False
+        self.share = scard.SCARD_SHARE_EXCLUSIVE if exclusive else scard.SCARD_SHARE_SHARED
         protocols = scard.SCARD_PROTOCOL_T0 | scard.SCARD_PROTOCOL_T1
-        rc, handle, self.protocol = scard.SCardConnect(context, reader,
-                                                       scard.SCARD_SHARE_SHARED, protocols)
+        rc, handle, self.protocol = scard.SCardConnect(context, reader, self.share, protocols)
         self.check(rc)
         self.handle = handle
 
     def check(self, rc: int) -> None:
         if rc == scard.SCARD_S_SUCCESS:
             return
-        if rc == scard.SCARD_W_RESET_CARD:  # pcscd resets the card when a holder dies
-            self.reset = True
+        if rc == scard.SCARD_W_RESET_CARD and self.share == scard.SCARD_SHARE_SHARED:
+            self.reset = True  # pcscd resets the card when a holder dies
             raise Retry()
         if rc == scard.SCARD_E_SHARING_VIOLATION:
             raise Retry()
-        raise Gone(rc)
+        raise failure(rc)
+
+    def status(self) -> None:
+        """Whether the handle still holds the card (SCardStatus: nothing is sent to it)."""
+        self.check(scard.SCardStatus(self.handle)[0])
 
     def close(self) -> None:
         if self.handle is not None:
@@ -528,7 +572,7 @@ class Card:
         if self.reset:
             self.reset = False
             rc, self.protocol = scard.SCardReconnect(
-                self.handle, scard.SCARD_SHARE_SHARED,
+                self.handle, self.share,
                 scard.SCARD_PROTOCOL_T0 | scard.SCARD_PROTOCOL_T1, scard.SCARD_LEAVE_CARD)
             self.check(rc)
         self.check(scard.SCardBeginTransaction(self.handle))
@@ -567,14 +611,17 @@ class Card:
             raise Malformed("no PIV applet")
 
     def read_key(self) -> bytes | None:
-        """The 9A certificate's public key (SPKI DER) if it is RSA-2048, else None."""
+        """The 9A certificate's public key (SPKI DER) if it is RSA-2048; None if there is no
+        certificate or it holds another kind of key. A reply that does not parse is Malformed."""
         data, sw = self.command(GET_CERT_9A, CERT_LIMIT)
         if sw != DONE:
             return None
         try:
             key = x509.load_der_x509_certificate(certificate_from_object(data)).public_key()
-        except (Malformed, ValueError, UnsupportedAlgorithm):
+        except UnsupportedAlgorithm:
             return None
+        except ValueError:
+            raise Malformed("certificate does not parse") from None
         if not isinstance(key, rsa.RSAPublicKey) or key.key_size != 2048:
             return None
         return spki(key)
@@ -605,8 +652,13 @@ def open_context(deadline: float) -> int | None:
 
 
 def tinytouch_readers(context: int) -> list[str]:
+    """The tinyTouch readers pcscd shows; ContextLost if the context is no good."""
     rc, names = scard.SCardListReaders(context, [])
-    return [n for n in names if n.startswith(NAME)] if rc == scard.SCARD_S_SUCCESS else []
+    if rc == scard.SCARD_S_SUCCESS:
+        return [n for n in names if n.startswith(NAME)]
+    if context_lost(rc):
+        raise ContextLost(rc)
+    return []
 
 
 def wait_for_readers(context: int, seconds: float) -> None:
@@ -621,16 +673,24 @@ def wait_for_readers(context: int, seconds: float) -> None:
 def find_card(context: int, keys: dict[bytes, rsa.RSAPublicKey],
               deadline: float) -> tuple[Card, bytes]:
     """The tinyTouch whose 9A key is enrolled. Raises NotFound: NO_KEY if every tinyTouch reader
-    holds another key, ABSENT if none answered before `deadline`."""
+    holds another key, ABSENT if none answered before `deadline` (reason "busy" if another
+    client held the card exclusively: the lock screen, which is listening)."""
     mismatched: set[str] = set()
+    busy = False
     while True:
-        names = tinytouch_readers(context)
+        try:
+            names = tinytouch_readers(context)
+        except ContextLost:
+            raise NotFound(ABSENT, "pcscd") from None
         for name in names:
             if name in mismatched:
                 continue
             try:
                 card = Card(context, name)
-            except (Retry, Gone):
+            except Retry:
+                busy = True
+                continue
+            except Gone:
                 continue  # the card may not be powered yet
             try:
                 with card.transaction():
@@ -649,7 +709,9 @@ def find_card(context: int, keys: dict[bytes, rsa.RSAPublicKey],
             raise NotFound(NO_KEY, "other_key")
         left = deadline - time.monotonic()
         if left <= 0:
-            raise NotFound(NO_KEY, "other_key") if mismatched else NotFound(ABSENT, "reader")
+            if mismatched:
+                raise NotFound(NO_KEY, "other_key")
+            raise NotFound(ABSENT, "busy" if busy else "reader")
         wait_for_readers(context, min(left, READER_POLL))
 
 
@@ -800,6 +862,190 @@ def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: Promp
             return PASSWORD, event
 
 
+class Listener:
+    """--timeout 0, the lock screen's listener: runs until a verified touch or PAM going away.
+    Absence, removal, card resets, pcscd restarts and refusals are waited out: while the device
+    is away it looks at sysfs only, every ABSENT_POLL, and holds no pcscd context; a card error
+    drops the handle and lists the readers again, a context error drops the context, and pcscd
+    refusing a context or a connection (it does while the session is inactive) is waited out:
+    each is retried after a back-off from BACKOFF[0] doubling to BACKOFF[1], reset when the
+    device comes back or the card answers a challenge. While it listens it holds the card
+    exclusively, so no other wait can take the touch (they find it busy). Every loop re-arms the
+    HEARTBEAT alarm.
+
+    A bad signature is logged and waited out (BAD_PAUSE); after BAD_CAP in one run it is capped:
+    it sends no more challenges but goes on holding the card exclusively until PAM goes away,
+    following it through unplugging and replugging as before (its hold checked with
+    SCardStatus, which sends the card nothing), so no other wait takes a touch made at the lock
+    screen. Ending would only let Plasma start a new listener with a new count. A verified
+    touch must also pass `gate`, a callable that returns None or the reason it refuses."""
+
+    def __init__(self, keys: dict[bytes, rsa.RSAPublicKey], prompt: Prompt, fields: dict,
+                 gate=lambda: None):
+        self.keys, self.prompt, self.fields, self.gate = keys, prompt, fields, gate
+        self.parent = getppid()
+        self.context = self.card = self.der = self.attempts = None
+        self.backoff, self.retry_at = BACKOFF[0], 0.0
+        self.away = False
+        self.busy = False  # another client held the card at the last look
+        self.listening = False
+        self.noted: set[str] = set()  # warnings already logged in this listening
+        self.bad = 0
+        self.capped = False
+
+    def event(self, kind: str, priority: int, **values) -> None:
+        log(kind, priority, **self.fields, event=kind, **values)
+
+    def note(self, event: str) -> None:
+        if event not in self.noted:
+            self.noted.add(event)
+            self.event(event, syslog.LOG_WARNING, key=key_id(self.der)[:16])
+
+    def pause(self, seconds: float) -> None:
+        if getppid() != self.parent:
+            raise ParentGone()
+        time.sleep(seconds)
+        if getppid() != self.parent:
+            raise ParentGone()
+
+    def drop(self, why: str | None, context: bool = False) -> None:
+        if self.card is not None:
+            self.card.close()
+            self.card = None
+        if context and self.context is not None:
+            scard.SCardReleaseContext(self.context)
+            self.context = None
+        if self.listening:
+            self.listening = False
+            if why:  # not at the end, which the result tells
+                self.event("paused", syslog.LOG_INFO, reason=why)
+
+    def back_off(self) -> None:
+        self.retry_at = time.monotonic() + self.backoff
+        self.backoff = min(self.backoff * 2, BACKOFF[1])
+
+    def run(self) -> tuple[int, str, bytes | None]:
+        try:
+            while True:
+                alarm(HEARTBEAT)
+                if not device_present():
+                    self.drop("absent", context=True)
+                    self.away = True
+                    self.pause(ABSENT_POLL)
+                    continue
+                if self.away:
+                    self.away, self.backoff, self.retry_at = False, BACKOFF[0], 0.0
+                wait = self.retry_at - time.monotonic()
+                if wait > 0:
+                    self.pause(min(wait, ABSENT_POLL))
+                    continue
+                try:
+                    if self.card is None:
+                        self.acquire()
+                    elif self.capped:
+                        self.card.status()
+                        self.pause(ABSENT_POLL)
+                    elif self.listen():
+                        return OK, "verified", self.der
+                except Refused:
+                    self.drop(None)
+                    self.back_off()
+                except ContextLost:
+                    self.drop("pcscd", context=True)
+                    self.back_off()
+                except Gone:
+                    self.drop("removed")
+                    self.back_off()
+        finally:
+            self.drop(None, context=True)
+
+    def acquire(self) -> None:
+        """Connect to the reader whose key is enrolled, or wait for one; NotFound(NO_KEY) if
+        every tinyTouch reader holds another key or no certificate. A reader that does not
+        answer, or answers outside what the firmware sends (as right after a resume), is tried
+        again after a back-off; one another client holds is tried again, with one `paused`
+        event (reason busy) for as long as it stays held."""
+        if self.context is None:
+            rc, context = scard.SCardEstablishContext(scard.SCARD_SCOPE_SYSTEM)
+            if rc != scard.SCARD_S_SUCCESS:
+                raise Refused(rc)
+            self.context = context
+        names = tinytouch_readers(self.context)
+        mismatched, busy, failing = set(), False, False
+        for name in names:
+            try:
+                card = Card(self.context, name, exclusive=True)
+            except Retry:
+                busy = True  # another client holds it (a wait, until its own wait ends)
+                continue
+            except (Refused, ContextLost):
+                raise
+            except Gone:
+                failing = True  # not powered yet, or gone again
+                continue
+            try:
+                with card.transaction():
+                    card.select()
+                    der = card.read_key()
+            except ContextLost:
+                card.close()
+                raise
+            except (Retry, Gone, Malformed):
+                card.close()
+                failing = True
+                continue
+            if der in self.keys:
+                self.card, self.der, self.busy = card, der, False
+                self.attempts, self.noted = Attempts(card, self.keys[der], self.note), set()
+                return
+            card.close()
+            mismatched.add(name)
+        if names and mismatched == set(names):
+            raise NotFound(NO_KEY, "other_key")
+        if busy and not self.busy:
+            self.event("paused", syslog.LOG_INFO, reason="busy")
+        self.busy = busy
+        if failing:
+            self.back_off()
+        elif names:
+            self.pause(READER_POLL)
+        else:
+            wait_for_readers(self.context, ABSENT_POLL)
+            self.pause(0)
+
+    def listen(self) -> bool:
+        """One challenge, then the pause before the next; True for a verified touch that
+        passes the gate."""
+        try:
+            outcome = self.attempts.next()
+        except Malformed:
+            outcome = BAD_SIGNATURE, "malformed"
+        if self.attempts.refused:  # the card answers as it should: back-offs start again
+            self.backoff = BACKOFF[0]
+        if not self.listening:  # a new wait: after the first challenge, as in await_touch
+            self.listening = True
+            self.prompt.show(self.attempts.stale)
+        if outcome is None:
+            self.pause(POLL)
+            return False
+        code, reason = outcome
+        if code == OK:
+            refusal = self.gate()
+            if refusal is None:
+                return True
+            self.event("refused", syslog.LOG_WARNING, reason=refusal, key=key_id(self.der)[:16])
+            self.pause(POLL)
+            return False
+        self.bad += 1
+        self.event("refused", syslog.LOG_ERR, reason=reason, key=key_id(self.der)[:16])
+        if self.bad >= BAD_CAP:
+            self.event("capped", syslog.LOG_ERR, bad=self.bad)
+            self.capped, self.listening = True, False  # no paused or waiting events after this
+            return False
+        self.pause(BAD_PAUSE)
+        return False
+
+
 # Verification under PAM.
 
 def service_label(service: str) -> str:
@@ -844,13 +1090,13 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
     where = locality()
     if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4 (see listen)
         return finish(PASSWORD if timeout else CONFIG, where)
-    tty = open_tty(tty_path, user) if tty_path else None
+    tty = open_tty(tty_path, user) if tty_path and timeout else None
     prompt = Prompt(prompt_text(service, tty is not None, timeout), closing=tty is None,
                     shown=lambda: log("waiting", syslog.LOG_INFO, **fields, event="waiting",
                                       timeout=f"{timeout:g}"))
     try:
         # sudo without a terminal (sudo -n, a script) must not wait and take the next touch.
-        if service == "sudo" and tty is None:
+        if service == "sudo" and tty is None and timeout:
             return finish(PASSWORD, "no_tty")
         try:
             keys = load_keys(user.pw_name)
@@ -858,6 +1104,13 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
             return finish(CONFIG, "key_file")
         if keys is None:
             return finish(NO_KEY, "not_enrolled")
+        if not timeout:
+            load_scard()
+            try:
+                code, reason, der = Listener({spki(k): k for k in keys}, prompt, fields).run()
+            except NotFound as missing:
+                return finish(missing.code, missing.reason)
+            return finish(code, reason, key_id(der))
         if not device_present():
             return finish(ABSENT, "sysfs")
         load_scard()
@@ -1191,7 +1444,7 @@ def main(argv: list[str], env: dict, *, guarded: bool = False) -> int:
         timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
         fields["mode"] = "timed" if timeout else "resident"
         if guarded:
-            guard(timeout)
+            guard(timeout, resident=not timeout)
         return verify(timeout, env, fields)
     except ParentGone:
         log("result", result_priority(PASSWORD), **fields, result=RESULTS[PASSWORD],

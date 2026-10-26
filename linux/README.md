@@ -323,18 +323,23 @@ fixed `MESSAGE_ID`, so a program can match it without reading the text:
 
 | Event | `MESSAGE_ID` | Sent when |
 |---|---|---|
-| waiting | `1ec68ffaa9ba47968cdeb372a343db0a` | the prompt is shown: a wait for a touch starts |
+| waiting | `1ec68ffaa9ba47968cdeb372a343db0a` | the prompt is shown: a wait for a touch starts, or a listener starts or resumes listening |
+| paused | `2b2a629d3f42442ab45e63dbd124e147` | a listener stops listening until it can go on (`REASON`: `absent`, `removed`, `pcscd`), or finds another program holding the card (`busy`) |
+| refused | `5bafb9f797004f2d8f1c2e42d4c6b315` | a listener refuses a touch and goes on listening |
+| capped | `0232df50600947b4909320165b054f26` | a listener has had too many bad signatures and sends no more challenges (it keeps the card) |
 | result | `fb7baa3bb7584ab9b96b41f482e4c30e` | the run ends |
 | stale_window | `ac9fe554729a4fbd9322c3faaadaeebc` | a touch made before the prompt was discarded |
 | paired | `7284f71682d54774a563af5e3ca2cee5` | pairing wrote a key file |
 
-`MESSAGE` is the event's `key=value` line, and each key also comes as its own field,
-`TINYTOUCH_<KEY>`: `SERVICE`, `USER` and `TTY` (as PAM gave them), `MODE` (`timed`, or
-`resident` for `--timeout 0`), and as the kind has them `EVENT`, `TIMEOUT` (the wait, in
-seconds), `RESULT`, `REASON` (for example `verified` or `timeout`), `KEY` (the start of the
-paired key's SHA-256), `MS` (the run's length) and `ERROR`. The events of one wait share the
-journal's `_PID`. If the journal cannot be reached, the line goes to syslog alone, without
-these fields. Events never hold the challenge, the signature or a key.
+A listener is a verifier run with `--timeout 0`: it listens until PAM goes away rather than for
+a set time (the lock screen's). `MESSAGE` is the event's `key=value` line, and each key
+also comes as its own field, `TINYTOUCH_<KEY>`: `SERVICE`, `USER` and `TTY` (as PAM gave them),
+`MODE` (`timed`, or `resident` for a listener), and as the kind has them `EVENT`, `TIMEOUT` (the
+wait, in seconds), `RESULT`, `REASON` (for example `verified` or `timeout`), `KEY` (the start of
+the paired key's SHA-256), `BAD` (bad signatures so far), `MS` (the run's length) and `ERROR`.
+The events of one run share the journal's `_PID`. If the journal cannot be reached, the line
+goes to syslog alone, without these fields. Events never hold the challenge, the signature or a
+key.
 
 Under `sudo` and polkit the verifier runs as root, so its events land in the system journal,
 which members of `wheel`, `adm` and `systemd-journal` can read, for example with
