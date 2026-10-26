@@ -250,8 +250,7 @@ directory `/etc/tinytouch/pcsc-drivers`: undo the `pcscd` drop-in first, as in S
 above, or keep that directory).
 
 If `sudo` stops working and no root shell is open: `run0` (systemd's own elevation, which goes
-through polkit's PAM file rather than sudo's) gives a root shell, as does logging in as root on
-a text console (Ctrl-Alt-F3) if root has a password.
+through polkit's PAM file rather than sudo's) gives a root shell.
 
 ### Limits
 
@@ -259,7 +258,8 @@ a text console (Ctrl-Alt-F3) if root has a password.
   the password, but it has not had an outside review.
 - The fingerprint sensor has no liveness detection, and its false-match rate is not published.
 - Wrong fingers are not counted or rate-limited by the host, which cannot see them; the device
-  only waits its `touch_cooldown_ms` (800 ms by default) between attempts.
+  only waits its `touch_cooldown_ms` between attempts (`tinytouch.py config touch_cooldown_ms`
+  shows it).
 - A factory reset makes new keys (the touch then stops working until you pair again) and turns
   `piv_auto_type` back on (`status --check` reports it).
 - A `tinytouch.py` command that asks for a touch also lets the card sign for 30 seconds without
@@ -320,8 +320,8 @@ They work as in sudo's file. There is no `seteuid`: polkit's helper runs PAM as 
 - A touch made before the message appeared is not used: the message then begins
   `An earlier touch was ignored.` Touch again.
 - Cancel closes the dialog, but its wait runs on to its end and grants nothing. Cancel counts as
-  one failed attempt toward faillock, as it does without tinyTouch. Each failed try (the dialog
-  allows three) starts a new wait. A dialog opened again, or a user switched in the dialog,
+  one failed attempt toward faillock, as it does without tinyTouch. Each failed try the KDE agent
+  allows in one dialog starts a new wait. A dialog opened again, or a user switched in the dialog,
   before an earlier wait ended may lose its first touch to that wait: touch again.
 - During a faillock lockout the dialog refuses the touch and the password alike until the
   lockout ends.
@@ -335,9 +335,8 @@ They work as in sudo's file. There is no `seteuid`: polkit's helper runs PAM as 
     sudo rm /etc/pam.d/polkit-1
 
 polkit then reads its own file again; `pacman -Qkk polkit` (as root) shows nothing altered. If
-polkit dialogs stop working and no root shell is open, `sudo` (its own PAM file) still works, and
-so does logging in as root on a text console (Ctrl-Alt-F3) if root has a password; `run0` does
-not, as it goes through polkit.
+polkit dialogs stop working and no root shell is open, `sudo` (its own PAM file) still works; `run0`
+does not, as it goes through polkit.
 
 ### Troubleshooting
 
