@@ -112,11 +112,13 @@ key paired with your user. The password always works too. Needs `python-pyscard`
 Root runs the verifier, so it is installed as a root-owned copy outside this checkout; it never
 runs from the checkout as root.
 
-    sudo install -d -m 0755 /usr/local/lib/tinytouch /etc/tinytouch /etc/tinytouch/keys
+    sudo install -d -m 0755 /usr/local/lib/tinytouch /usr/local/lib/tinytouch/pam.d /etc/tinytouch /etc/tinytouch/keys
     sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify
     sudo install -m 0644 linux/tinytouch_serial.py /usr/local/lib/tinytouch/
+    sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
 
-Repeat the install lines above after updating the checkout.
+Repeat the install lines above after updating the checkout. `pam.d/` is the verifier's own PAM
+directory, used only by the lock screen (below).
 
 ### Pair
 
@@ -216,8 +218,9 @@ and check that it is the packaged file again: the two hashes match, `cmp` prints
     cmp /etc/pam.d/sudo <backup folder>/sudo
     pacman -Qkk sudo
 
-To remove everything: `rm -r /usr/local/lib/tinytouch /etc/tinytouch /var/lib/tinytouch`
-(this also deletes the backups, including the saved `sudo` file, and the smart-card driver
+To remove everything, first undo each PAM file (sudo's here, polkit's and the lock screen's
+below), then `rm -r /usr/local/lib/tinytouch /etc/tinytouch /var/lib/tinytouch` (this also
+deletes the backups, including the saved `sudo` file, and the smart-card driver
 directory `/etc/tinytouch/pcsc-drivers`: undo the `pcscd` drop-in first, as in Smart card
 above, or keep that directory).
 
@@ -247,7 +250,8 @@ a text console (Ctrl-Alt-F3) if root has a password.
 - If the verifier ever hangs and its watchdog kills it, the terminal may be left not
   showing what you type; `stty sane` (typed blind) or `reset` fixes it.
 - Two prompts waiting at once (two terminals, or `sudo` and a polkit dialog) race for one touch:
-  whichever asks first after the touch gets it.
+  whichever asks first after the touch gets it. The lock screen is the exception: while it
+  listens, it holds the card alone.
 
 ## Fingerprint for polkit
 
@@ -315,6 +319,94 @@ polkit runs the PAM stack in a sandboxed service, `polkit-agent-helper@.service`
 that the sandbox blocks needs a drop-in, described in `polkit-agent-helper(8)`; the verifier
 needs none.
 
+## Fingerprint at the lock screen
+
+Plasma's lock screen checks the password and, beside it, the PAM service `kde-fingerprint`. With
+the line of `linux/pam/kde-fingerprint` in that service, the lock screen listens for a touch while
+it is locked. Needs the sudo setup above (the installed verifier with its `pam.d/`, and pairing).
+The login screen (Plasma Login) uses its own services, so the first login still takes the
+password.
+
+### Install
+
+Keep a root shell open on a text console (Ctrl-Alt-F3) while trying it: if the lock screen
+misbehaves, `loginctl unlock-session` there unlocks it. Bring the desktop back to the front for
+each try, as pcscd serves only the session in front. `/usr/lib/kscreenlocker_greet --testing`
+shows the lock screen in a window, without locking. Write `/etc/pam.d/kde-fingerprint` as
+Plasma's file with the line of `linux/pam/kde-fingerprint` after its `pam_nologin.so` line (the
+command does nothing if the file exists):
+
+    sudo sh -c 'set -e; test ! -e /etc/pam.d/kde-fingerprint; t=$(mktemp); sed "/pam_nologin\.so/r linux/pam/kde-fingerprint" /usr/lib/pam.d/kde-fingerprint > "$t"; install -m 0644 "$t" /etc/pam.d/kde-fingerprint; rm "$t"'
+    diff /usr/lib/pam.d/kde-fingerprint /etc/pam.d/kde-fingerprint
+
+`diff` shows the one added line:
+
+    auth       [success=done default=die]  pam_exec.so          quiet quiet_log stdout /usr/local/lib/tinytouch/tinytouch-verify --timeout 0
+
+`--timeout 0` makes the verifier listen until the lock screen ends it. `[success=done
+default=die]` makes the line decide alone: nothing after it runs, neither Plasma's
+`pam_faillock.so preauth` (whose delay after a failure would keep Plasma restarting a listener
+that cannot work) nor `-auth required pam_fprintd.so` (absent here, it would mark the listener
+unavailable for the whole lock). Faillock is checked by the verifier itself at each touch,
+through its own PAM service `tinytouch-faillock` in its `pam.d/`:
+
+    auth required pam_faillock.so preauth silent nodelay
+
+So the limits come from `/etc/security/faillock.conf`: options written on PAM lines elsewhere
+are not seen by this check, and belong in `faillock.conf`. The `other` file beside it refuses
+everything else:
+
+    auth required pam_deny.so
+    account required pam_deny.so
+    password required pam_deny.so
+    session required pam_deny.so
+
+Leave `[Authenticators] Fingerprint=true` out of `kscreenlockerrc`: it would let you pick
+fingerprint as the lock screen's only method, and while it is picked the password is not
+checked.
+
+### What happens
+
+- From the first key press, click or mouse move after locking until it unlocks, the lock screen
+  listens: touch an enrolled finger to unlock, or type the password as before. Before that first
+  wake nothing listens, and a touch then is spent: touch again after waking. Nothing on the lock
+  screen mentions the touch (Plasma 6.8.1 shows no hint).
+- The device can be unplugged and plugged back, and the PC can sleep and wake, while locked;
+  touch works afterwards without unlocking first. A touch made while the device was away is
+  spent.
+- A faillock lockout (too many wrong passwords) blocks the touch too, until the lockout ends;
+  then touch works again within the same lock.
+- After 5 signatures in one lock that do not check out (the verifier's `BAD_CAP`), the touch
+  stops working for that lock; the password still works. The lock screen goes on holding the
+  card, through unplugging and plugging back too, so no other wait can take a touch made there.
+- While the lock screen listens, it holds the card alone: a `sudo` or polkit request made while
+  locked (a timer, tmux, SSH, a dialog hidden behind the lock screen) finds the card busy and
+  goes to the password within 2 seconds (the verifier's `READER_WAIT`; logged `reason=busy`). A
+  wait that held the card first is waited for, until it ends.
+- The verifier listens as you, and as a process other processes of yours cannot attach to.
+  Its events land in your own journal (`journalctl --user -t tinytouch-verify`).
+
+### Undo
+
+    sudo rm /etc/pam.d/kde-fingerprint
+
+The next lock reads Plasma's own file again; `pacman -Qkk kscreenlocker` (as root) shows nothing
+altered. If the lock screen ever refuses both touch and password, unlock it from a text console:
+`loginctl unlock-session` (as root, or as you for your own session).
+
+### Limits
+
+- Before the first wake nothing holds the card, so a touch then could approve a request hidden
+  behind the lock screen.
+- `kde-fingerprint` is fprintd's service: a fingerprint reader handled by fprintd would be
+  passed over by this line.
+- A program that keeps the card open for long (a PC/SC client such as OpenSC through p11-kit,
+  or scdaemon) keeps the lock screen from listening until it lets go; the journal then shows a
+  `paused` event with reason `busy`.
+- Under the lock screen, pcscd lets the verifier in because polkit counts processes outside any
+  login session, such as the lock screen's, as part of your graphical session; under polkit's
+  sandbox, faillock works because `/run` stays writable there, which systemd does not document.
+
 ## Events, for trays
 
 The verifier sends each event to the journal with `SYSLOG_IDENTIFIER=tinytouch-verify` and
@@ -343,7 +435,8 @@ key.
 
 Under `sudo` and polkit the verifier runs as root, so its events land in the system journal,
 which members of `wheel`, `adm` and `systemd-journal` can read, for example with
-`journalctl -f -t tinytouch-verify -o json`.
+`journalctl -f -t tinytouch-verify -o json`. Under the lock screen it runs as you, so they land
+in your own journal (`journalctl --user`).
 
 ## Tests
 

@@ -13,7 +13,8 @@ import tinytouch as tt  # noqa: E402
 import tinytouch_piv as tp  # noqa: E402
 
 README = (LINUX / "README.md").read_text()
-PAM_DIR = LINUX / "pam"
+PAM_DIR = LINUX / "pam"  # the lines added to a system PAM service, one file per service
+OWN_PAM_DIR = LINUX / "pam.d"  # the verifier's own PAM directory, installed as it is
 PAM_RULE = re.compile(r"-?(auth|account|password|session)\s")
 
 
@@ -26,28 +27,35 @@ def words(line: str) -> str:
     return " ".join(line.split())
 
 
-def pam_files() -> dict[str, list[str]]:
+def pam_files(directory: Path = PAM_DIR) -> dict[str, list[str]]:
     """linux/pam/<service>: the PAM lines tinyTouch adds for that service."""
     return {path.name: [line for line in path.read_text().splitlines() if line.strip()]
-            for path in sorted(PAM_DIR.iterdir())}
+            for path in sorted(directory.iterdir())}
 
 
 class PamTextTest(unittest.TestCase):
     def test_every_line_is_a_pam_rule(self):
-        for name, lines in pam_files().items():
-            for line in lines:
-                with self.subTest(service=name, line=line):
-                    self.assertRegex(line, PAM_RULE)
+        for directory in (PAM_DIR, OWN_PAM_DIR):
+            for name, lines in pam_files(directory).items():
+                for line in lines:
+                    with self.subTest(service=name, line=line):
+                        self.assertRegex(line, PAM_RULE)
 
     def test_readme_shows_exactly_the_lines_of_linux_pam(self):
         shown = {words(line) for line in code_lines(README) if PAM_RULE.match(line)}
-        kept = {words(line) for lines in pam_files().values() for line in lines}
+        kept = {words(line) for directory in (PAM_DIR, OWN_PAM_DIR)
+                for lines in pam_files(directory).values() for line in lines}
         self.assertEqual(shown, kept)
 
     def test_readme_applies_each_file(self):
         for name in pam_files():
             with self.subTest(service=name):
                 self.assertIn(f"linux/pam/{name}", README)
+        self.assertIn("linux/pam.d/", README)
+
+    def test_own_pam_directory_holds_the_faillock_service(self):
+        self.assertEqual(sorted(pam_files(OWN_PAM_DIR)), sorted([tp.FAILLOCK_SERVICE, "other"]))
+        self.assertEqual(tp.PAM_CONFDIR.name, OWN_PAM_DIR.name)
 
     def test_pam_exec_runs_the_installed_verifier(self):
         for name, lines in pam_files().items():
@@ -89,6 +97,11 @@ class TextTest(unittest.TestCase):
     def test_watchdog_margin_is_named_once(self):
         found = re.findall(r"(\d+) seconds after its wait ends", README)
         self.assertEqual(found, [str(tp.WATCHDOG_MARGIN)])
+
+    def test_named_constants_are_quoted_with_their_values(self):
+        for text in (f"After {tp.BAD_CAP} signatures", f"within {tp.READER_WAIT:g} seconds"):
+            with self.subTest(text=text):
+                self.assertIn(text, README)
 
     def test_journal_identifier(self):
         self.assertIn(f"journalctl -t {tp.IDENT}", README)

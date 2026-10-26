@@ -20,14 +20,16 @@ sys.path.insert(0, str(LINUX))
 import tinytouch_piv as tp  # noqa: E402
 
 
-def verifier_lines(helper: Path) -> dict[str, str]:
-    """Each linux/pam service's pam_exec line, running `helper` instead of the verifier."""
+def verifier_lines(helper: Path) -> dict[str, tuple[str, str]]:
+    """Each linux/pam service's pam_exec line, running `helper` instead of the verifier, with
+    its control."""
     lines = {}
     for path in sorted(PAM_DIR.iterdir()):
         for line in path.read_text().splitlines():
             words = line.split()
             if "pam_exec.so" in words:
-                lines[path.name] = " ".join(words[:words.index(str(tp.INSTALLED))] + [str(helper)])
+                lines[path.name] = (words[1], " ".join(words[:words.index(str(tp.INSTALLED))]
+                                                       + [str(helper)]))
     return lines
 
 
@@ -42,6 +44,8 @@ class HarnessTest(unittest.TestCase):
     def setUp(self):
         self.confdir = Path(tempfile.mkdtemp(prefix="tinytouch-pam-"))
         self.addCleanup(subprocess.run, ["rm", "-rf", str(self.confdir)])
+        # libpam reads `other` from the confdir too, and logs an error without one.
+        (self.confdir / "other").write_bytes((LINUX / "pam.d" / "other").read_bytes())
 
     def run_stack(self, text: str, *extra):
         (self.confdir / SERVICE).write_text(text)
@@ -111,12 +115,14 @@ class HarnessTest(unittest.TestCase):
     @unittest.skipUnless(module_exists("pam_exec.so"), "pam_exec not found")
     def test_verifier_lines_pass_stdout_and_the_result(self):
         # The lines of linux/pam with a script in the verifier's place: its output reaches the
-        # conversation, its exit 0 ends the stack, anything else falls through to pam_deny.
+        # conversation, its exit 0 ends the stack, anything else falls through to pam_deny
+        # (sufficient) or ends it with pam_exec's PAM_SYSTEM_ERR (the lock screen's die).
         script = self.confdir / "helper"
         lines = verifier_lines(script)
-        self.assertIn("sudo", lines)
-        for service, line in lines.items():
-            for code, expected in ((0, 0), (1, 7)):
+        self.assertEqual(set(lines), {"sudo", "polkit-1", "kde-fingerprint"})
+        for service, (control, line) in lines.items():
+            failed = {"sufficient": 7, "[success=done": 4}[control]
+            for code, expected in ((0, 0), (1, failed)):
                 with self.subTest(service=service, code=code):
                     script.write_text(f"#!/bin/sh\necho \"PAM_TTY=$PAM_TTY PAM_TYPE=$PAM_TYPE\"\n"
                                       f"exit {code}\n")

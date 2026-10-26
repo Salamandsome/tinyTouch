@@ -79,6 +79,10 @@ BACKUP_ROOT = Path("/var/lib/tinytouch/backup")
 PROC = Path("/proc")
 DEV = "/dev"
 SELF = Path(__file__)
+# The verifier's own PAM directory, linux/pam.d installed beside it, root-owned like it: the
+# faillock check's service, and `other`, which libpam reads too (and logs an error without).
+PAM_CONFDIR = SELF.parent / "pam.d"
+FAILLOCK_SERVICE = "tinytouch-faillock"
 TRUSTED_ROOT = Path("/")  # every directory from here down to a trusted file is checked
 TRUSTED_UID = 0
 POLL = 0.25  # seconds between challenges: about four a second within the firmware's 10 s window
@@ -95,6 +99,7 @@ BAD_CAP = 5  # bad signatures in one run, after which it sends no more challenge
 HEARTBEAT = 30  # seconds of the watchdog alarm, re-armed on every loop
 scard = None  # smartcard.scard, imported once the environment is empty
 systemd = None  # Systemd, loaded on first use
+pam = None  # Pam, loaded on first use
 geteuid = os.geteuid
 getppid = os.getppid
 alarm = signal.alarm
@@ -316,6 +321,68 @@ def load_systemd() -> Systemd:
     if systemd is None:
         systemd = Systemd()
     return systemd
+
+
+class PamConv(ctypes.Structure):
+    _fields_ = [("conv", ctypes.c_void_p), ("appdata_ptr", ctypes.c_void_p)]
+
+
+PAM_SUCCESS, PAM_AUTH_ERR, PAM_SILENT = 0, 7, 0x8000
+
+
+class Pam:
+    """libpam through ctypes, for an authentication that needs no conversation: the
+    conversation function is NULL (libpam refuses any module that asks), so no callback."""
+
+    def __init__(self):
+        lib = ctypes.CDLL("libpam.so.0")
+        lib.pam_start_confdir.argtypes = [ctypes.c_char_p, ctypes.c_char_p,
+                                          ctypes.POINTER(PamConv), ctypes.c_char_p,
+                                          ctypes.POINTER(ctypes.c_void_p)]
+        lib.pam_start_confdir.restype = ctypes.c_int
+        lib.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.pam_authenticate.restype = ctypes.c_int
+        lib.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.pam_end.restype = ctypes.c_int
+        self.lib = lib
+
+    def authenticate(self, service: str, user: str, confdir: Path, flags: int) -> int:
+        """pam_start_confdir, pam_authenticate, pam_end: the PAM result."""
+        conversation = PamConv(None, None)
+        handle = ctypes.c_void_p()
+        rc = self.lib.pam_start_confdir(service.encode(), user.encode(),
+                                        ctypes.byref(conversation), str(confdir).encode(),
+                                        ctypes.byref(handle))
+        if rc != PAM_SUCCESS:
+            return rc
+        try:
+            rc = self.lib.pam_authenticate(handle, flags)
+        finally:
+            self.lib.pam_end(handle, rc)
+        return rc
+
+
+def load_pam() -> Pam:
+    global pam
+    if pam is None:
+        pam = Pam()
+    return pam
+
+
+def faillock_gate(user: str):
+    """The listener's gate: whether faillock has locked `user` out after too many wrong
+    passwords, asked at each verified touch, since the lock screen's PAM line stands before the
+    vendor's preauth. The service file holds faillock's preauth alone, so faillock.conf decides;
+    an unreadable tally reads as not locked, as for the vendor's line."""
+    def gate() -> str | None:
+        try:
+            rc = load_pam().authenticate(FAILLOCK_SERVICE, user, PAM_CONFDIR, PAM_SILENT)
+        except Exception:
+            return "faillock_error"
+        if rc == PAM_SUCCESS:
+            return None
+        return "locked" if rc == PAM_AUTH_ERR else "faillock_error"
+    return gate
 
 
 def locality() -> str:
@@ -1088,8 +1155,15 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
     if user is None:
         return finish(NO_KEY, "user")
     where = locality()
-    if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4 (see listen)
+    if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4 (see Listener)
         return finish(PASSWORD if timeout else CONFIG, where)
+    if not timeout:
+        try:
+            faillock = read_trusted(PAM_CONFDIR / FAILLOCK_SERVICE)
+        except ConfigError:
+            faillock = None
+        if faillock is None:
+            return finish(CONFIG, "faillock_file")
     tty = open_tty(tty_path, user) if tty_path and timeout else None
     prompt = Prompt(prompt_text(service, tty is not None, timeout), closing=tty is None,
                     shown=lambda: log("waiting", syslog.LOG_INFO, **fields, event="waiting",
@@ -1107,7 +1181,8 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
         if not timeout:
             load_scard()
             try:
-                code, reason, der = Listener({spki(k): k for k in keys}, prompt, fields).run()
+                code, reason, der = Listener({spki(k): k for k in keys}, prompt, fields,
+                                             faillock_gate(user.pw_name)).run()
             except NotFound as missing:
                 return finish(missing.code, missing.reason)
             return finish(code, reason, key_id(der))

@@ -14,6 +14,7 @@ import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,7 @@ sys.path.insert(0, str(LINUX))
 import tinytouch_piv as tp  # noqa: E402
 import tinytouch_serial as ts  # noqa: E402
 from fake_device import FakeDevice, new_state  # noqa: E402
-from fake_libs import FakeSystemd  # noqa: E402
+from fake_libs import FakePam, FakeSystemd  # noqa: E402
 from fake_pcsc import FakeCard, FakeScard, self_signed, shared_key, spki_pem  # noqa: E402
 from test_serial import ModemLines  # noqa: E402
 
@@ -90,6 +91,15 @@ class Fixture(unittest.TestCase):
         (self.sys / "bus" / "usb" / "devices" / "usb1").mkdir()
         self.add_usb("1-4", "303a", "4001", "tinyTouch", "tinyTouch")
         self.systemd = FakeSystemd()
+        self.pam = FakePam()
+        self.confdir = self.root / tp.PAM_CONFDIR.relative_to("/")  # the faillock service
+        self.confdir.mkdir(parents=True)
+        for directory in self.confdir.relative_to(self.root).parents:
+            (self.root / directory).chmod(0o755)
+        self.confdir.chmod(0o755)
+        self.faillock = self.confdir / tp.FAILLOCK_SERVICE
+        self.faillock.write_bytes((LINUX / "pam.d" / tp.FAILLOCK_SERVICE).read_bytes())
+        self.faillock.chmod(0o644)
         self.proc = self.tmp / "proc"
         self.proc.mkdir()
         self.scard = FakeScard()
@@ -101,7 +111,8 @@ class Fixture(unittest.TestCase):
             tp, SYS_ROOT=self.sys, KEY_DIR=self.keys, TRUSTED_ROOT=self.root,
             TRUSTED_UID=os.getuid(), BACKUP_ROOT=self.root / "var" / "lib" / "tinytouch" / "backup",
             PROC=self.proc, POLL=0.01, READER_WAIT=0.3, ABSENT_POLL=0.02, BACKOFF=(0.02, 0.16),
-            BAD_PAUSE=0.05, scard=self.scard, systemd=self.systemd, write_log=self.capture_log,
+            BAD_PAUSE=0.05, scard=self.scard, systemd=self.systemd, pam=self.pam,
+            PAM_CONFDIR=self.confdir, write_log=self.capture_log,
             alarm=self.alarms.append, getppid=lambda: self.parent)
         patches.start()
         self.addCleanup(patches.stop)
@@ -746,6 +757,56 @@ class ResidentTest(Fixture):
         self.assertIn("reason=parent_gone", self.results()[-1])
         self.assert_card_left_clean()
 
+    def test_unlocked_touch_is_accepted(self):
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertEqual(self.pam.calls, [(tp.FAILLOCK_SERVICE, USER, self.confdir, 0x8000)])
+
+    def test_locked_out_touch_is_refused_until_the_lockout_ends(self):
+        self.pam.results = [tp.PAM_AUTH_ERR]
+        self.card.on_ga[2] = "touch"
+        self.card.on_ga[6] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertEqual(len(self.pam.calls), 2)
+        self.assertEqual(self.kinds(), ["waiting", "refused", "result"])
+        refused = self.entries("refused")[0]
+        self.assertEqual(refused["TINYTOUCH_REASON"], "locked")
+        self.assertEqual(refused["PRIORITY"], str(tp.syslog.LOG_WARNING))
+
+    def test_faillock_errors_refuse_the_touch_and_listening_goes_on(self):
+        self.pam.results = [26, OSError("libpam.so.0: cannot open shared object file")]
+        for ga in (2, 6, 10):
+            self.card.on_ga[ga] = "touch"
+        self.assertEqual(self.listen(), 0)
+        self.assertEqual([e["TINYTOUCH_REASON"] for e in self.entries("refused")],
+                         ["faillock_error"] * 2)
+
+    def test_faillock_service_file_must_be_there_and_root_owned(self):
+        cases = {"missing": lambda: self.faillock.unlink(),
+                 "writable": lambda: self.faillock.chmod(0o664),
+                 "writable directory": lambda: self.confdir.chmod(0o775),
+                 "symlink": lambda: (self.faillock.rename(self.confdir / "real"),
+                                     self.faillock.symlink_to(self.confdir / "real"))}
+        for name, spoil in cases.items():
+            with self.subTest(name):
+                spoil()
+                self.assertEqual(self.listen(), 4)
+                self.assertLess(self.elapsed, 0.05)
+                self.assertEqual(self.scard.calls, [])
+                self.assertIn("reason=faillock_file", self.results()[-1])
+                for path in (self.faillock, self.confdir / "real"):
+                    if path.is_symlink() or path.exists():
+                        path.unlink()
+                self.confdir.chmod(0o755)
+                self.faillock.write_bytes((LINUX / "pam.d" / tp.FAILLOCK_SERVICE).read_bytes())
+                self.faillock.chmod(0o644)
+
+    def test_timed_waits_leave_faillock_to_their_pam_line(self):
+        self.faillock.unlink()
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.run_main("--timeout", "5"), 0)
+        self.assertEqual(self.pam.calls, [])
+
     def test_a_capped_listener_keeps_the_card_through_replugs(self):
         held, capped_at = [], []
         shares = lambda: sorted(self.scard.shares.values())  # noqa: E731
@@ -1312,6 +1373,47 @@ class EventTest(Fixture):
         self.assertEqual(self.entries()[-1]["PRIORITY"], str(tp.syslog.LOG_ERR))
 
 
+def pam_module(name: str) -> bool:
+    return Path("/usr/lib/security", name).exists()
+
+
+@unittest.skipUnless(pam_module("pam_faillock.so"), "Linux-PAM's pam_faillock not found")
+class PamBindingTest(unittest.TestCase):
+    """The libpam binding against the real libpam, with a throwaway confdir and tally: the
+    shipped faillock service line, pointed at a temporary tally, reads a lockout."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tinytouch-pam-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.confdir, self.tally = self.tmp / "pam.d", self.tmp / "tally"
+        shutil.copytree(LINUX / "pam.d", self.confdir)  # with `other`: libpam logs nothing
+        self.tally.mkdir()
+        self.conf = self.tmp / "faillock.conf"
+        self.conf.write_text("deny = 2\nunlock_time = 600\n")
+        self.options = f"dir={self.tally} conf={self.conf} no_log_info"
+
+    def authenticate(self, service, text):
+        (self.confdir / service).write_text(text)
+        return tp.Pam().authenticate(service, USER, self.confdir, tp.PAM_SILENT)
+
+    def test_results_come_through(self):
+        self.assertEqual(self.authenticate("permit", "auth required pam_permit.so\n"),
+                         tp.PAM_SUCCESS)
+        self.assertEqual(self.authenticate("deny", "auth required pam_deny.so\n"),
+                         tp.PAM_AUTH_ERR)
+
+    def test_shipped_faillock_line_reads_a_lockout(self):
+        line = (LINUX / "pam.d" / tp.FAILLOCK_SERVICE).read_text().strip()
+        check = f"{line} {self.options}\n"
+        self.assertEqual(self.authenticate(tp.FAILLOCK_SERVICE, check), tp.PAM_SUCCESS)
+        # Two failures, as pam_faillock's authfail records them (faillock.h struct tally:
+        # source[52], reserved, status TALLY_STATUS_VALID, time); written directly, since
+        # authfail tries an audit message, which a user may not send and libpam then logs.
+        record = b"\0" * 52 + struct.pack("=HHQ", 0, 1, int(time.time()))
+        (self.tally / USER).write_bytes(record * 2)
+        self.assertEqual(self.authenticate(tp.FAILLOCK_SERVICE, check), tp.PAM_AUTH_ERR)
+
+
 class JournalBindingTest(unittest.TestCase):
     def test_sendv_prototype(self):
         c = tp.ctypes
@@ -1339,11 +1441,12 @@ from cryptography.hazmat.primitives import serialization
 key = serialization.load_pem_private_key(Path(config["key"]).read_bytes(), None)
 scard = fake_pcsc.FakeScard({"tinyTouch 00 00": fake_pcsc.FakeCard(key)})
 card = scard.card
-for name in ("SYS_ROOT", "KEY_DIR", "TRUSTED_ROOT"):
+for name in ("SYS_ROOT", "KEY_DIR", "TRUSTED_ROOT", "PAM_CONFDIR"):
     setattr(tp, name, Path(config[name]))
 tp.TRUSTED_UID, tp.POLL, tp.scard = os.getuid(), 0.02, scard
 tp.HEARTBEAT = config.get("HEARTBEAT", tp.HEARTBEAT)
 tp.systemd = fake_libs.FakeSystemd()
+tp.pam = fake_libs.FakePam()
 tp.write_log = lambda priority, line: None
 event = config.get("event")
 
@@ -1389,7 +1492,8 @@ class ProcessTest(Fixture):
         self.marker = self.tmp / "stuck"
         config = {"path": [str(TESTS), str(LINUX)], "key": str(self.key_file), "argv": argv,
                   "event": event, "marker": str(self.marker), "SYS_ROOT": str(self.sys),
-                  "KEY_DIR": str(self.keys), "TRUSTED_ROOT": str(self.root), **extra}
+                  "KEY_DIR": str(self.keys), "TRUSTED_ROOT": str(self.root),
+                  "PAM_CONFDIR": str(self.confdir), **extra}
         return [sys.executable, "-c", DRIVER, json.dumps(config)], child_env(env or self.env)
 
     def wait_for_marker(self, seconds=10):

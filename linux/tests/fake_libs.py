@@ -1,6 +1,7 @@
 """Stand-ins for the C libraries the verifier reaches through ctypes, shaped like its wrapper
-classes (tinytouch_piv.Systemd): sd-login answers come from attributes and journal entries are
-kept in a list, so no test asks the real logind or writes to the real journal."""
+classes (tinytouch_piv.Systemd, tinytouch_piv.Pam): sd-login answers come from attributes,
+journal entries are kept in a list and PAM results are given in advance, so no test asks the
+real logind, writes to the real journal or reads the real faillock tally."""
 
 import errno
 
@@ -35,3 +36,16 @@ class FakeSystemd:
         assert len(entry) == len(fields), "a field was sent twice"
         self.journal.append(entry)
         return 0
+
+
+class FakePam:
+    def __init__(self):
+        self.results: list[int | Exception] = []  # successive results, then PAM_SUCCESS
+        self.calls: list[tuple] = []
+
+    def authenticate(self, service: str, user: str, confdir, flags: int) -> int:
+        self.calls.append((service, user, confdir, flags))
+        result = self.results.pop(0) if self.results else 0
+        if isinstance(result, Exception):
+            raise result
+        return result
