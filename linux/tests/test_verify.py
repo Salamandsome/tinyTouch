@@ -1683,6 +1683,12 @@ class BackUpTest(Fixture):
                              stat.S_IMODE(original.stat().st_mode))
             self.assertIn(f"Saved {original} as {copy}", self.out)
 
+    def test_a_verifier_larger_than_a_key_file_is_trusted(self):
+        # Its own copy is checked by owner and mode alone: the key files' size limit is not its.
+        self.installed.write_bytes(b"#" * (tp.KEY_FILE_LIMIT + 1))
+        self.assertEqual(self.back_up(self.pam_file), 0)
+        self.assertIn("Saved", self.out)
+
     def test_a_second_backup_gets_its_own_folder(self):
         self.assertEqual(self.back_up(self.pam_file), 0)
         self.assertEqual(self.back_up(self.pam_file), 0)
@@ -1757,6 +1763,14 @@ class EnrolTest(Fixture):
         # The verifier accepts what pairing wrote.
         self.card.on_ga[6] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
+
+    def test_a_verifier_larger_than_a_key_file_can_pair(self):
+        with self.installed.open("ab") as installed:
+            installed.write(b"#" * (tp.KEY_FILE_LIMIT + 1))
+        self.serial_copy.write_bytes(self.serial_copy.read_bytes() + b"#" * tp.KEY_FILE_LIMIT)
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.pair(), 0)
+        self.assertEqual(self.path.read_bytes(), spki_pem(self.card.key))
 
     def test_creates_missing_directories(self):
         subprocess.run(["rm", "-rf", str(self.keys.parent)])

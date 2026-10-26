@@ -449,9 +449,11 @@ def echo_off(fd: int | None):
 
 # The key store: /etc/tinytouch/keys/<user>.pem, root-owned all the way down.
 
-def read_trusted(path: Path, allowed_mode: int = 0o644) -> bytes | None:
-    """The file's bytes if it and every directory above it (from TRUSTED_ROOT) are owned by
-    TRUSTED_UID, not symlinks and not group- or world-writable; None if it does not exist."""
+def open_trusted(path: Path, allowed_mode: int) -> int | None:
+    """A descriptor for `path` (the caller closes it) if it and every directory above it (from
+    TRUSTED_ROOT) are owned by TRUSTED_UID, not symlinks and not group- or world-writable, and
+    the file is regular with no mode bit beyond `allowed_mode`; None if it does not exist.
+    Unsafe raises ConfigError."""
     try:
         parts = path.relative_to(TRUSTED_ROOT).parts
     except ValueError:
@@ -475,8 +477,36 @@ def read_trusted(path: Path, allowed_mode: int = 0o644) -> bytes | None:
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != TRUSTED_UID
-                or stat.S_IMODE(info.st_mode) & ~allowed_mode or info.st_size > KEY_FILE_LIMIT):
+                or stat.S_IMODE(info.st_mode) & ~allowed_mode):
             raise ConfigError(f"{path} is not a root-owned file of mode {allowed_mode:o}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def is_trusted(path: Path, allowed_mode: int) -> bool:
+    """Whether `path` is safely root-owned (open_trusted), from its metadata alone: for files
+    the verifier does not read itself (its own copy, the serial module, the faillock service)."""
+    try:
+        fd = open_trusted(path, allowed_mode)
+    except ConfigError:
+        return False
+    if fd is None:
+        return False
+    os.close(fd)
+    return True
+
+
+def read_trusted(path: Path, allowed_mode: int = 0o644) -> bytes | None:
+    """The bytes of a safely root-owned file (open_trusted) of at most KEY_FILE_LIMIT bytes;
+    None if it does not exist."""
+    fd = open_trusted(path, allowed_mode)
+    if fd is None:
+        return None
+    try:
+        if os.fstat(fd).st_size > KEY_FILE_LIMIT:
+            raise ConfigError(f"{path} is too large")
         data = b""
         while chunk := os.read(fd, KEY_FILE_LIMIT + 1 - len(data)):
             data += chunk
@@ -1159,11 +1189,7 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
     if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4 (see Listener)
         return finish(PASSWORD if timeout else CONFIG, where)
     if not timeout:
-        try:
-            faillock = read_trusted(PAM_CONFDIR / FAILLOCK_SERVICE)
-        except ConfigError:
-            faillock = None
-        if faillock is None:
+        if not is_trusted(PAM_CONFDIR / FAILLOCK_SERVICE, 0o644):
             return finish(CONFIG, "faillock_file")
     tty = open_tty(tty_path, user) if tty_path and timeout else None
     prompt = Prompt(prompt_text(service, tty is not None, timeout), closing=tty is None,
@@ -1272,11 +1298,7 @@ def serial_module():
 def device_problems() -> list[str]:
     """Why the attached device may not be paired: the `status --check` conditions, keys, and at
     least one enrolled finger (with none, the serial AUTH grants windows without a touch)."""
-    try:
-        trusted = read_trusted(SELF.parent / "tinytouch_serial.py", 0o644) is not None
-    except ConfigError:
-        trusted = False
-    if not trusted:
+    if not is_trusted(SELF.parent / "tinytouch_serial.py", 0o644):
         return ["tinytouch_serial.py is not installed beside the verifier as a root-owned "
                 "file of mode 644 (repeat the install lines in linux/README.md)"]
     try:
@@ -1385,11 +1407,7 @@ def back_up_files(names: list[str]) -> int:
     if geteuid() != 0:
         say(f"error: backups go to {BACKUP_ROOT}; run it as root")
         return CONFIG
-    try:
-        trusted = read_trusted(SELF, 0o755) is not None
-    except ConfigError:
-        trusted = False
-    if not trusted:
+    if not is_trusted(SELF, 0o755):
         say("error: backups are made only by an installed, root-owned verifier, never from a "
             "checkout")
         return CONFIG
@@ -1429,11 +1447,7 @@ def enrol(name: str | None, timeout: float) -> int:
     except KeyError:
         say(f"error: there is no user {name}")
         return CONFIG
-    try:
-        trusted = read_trusted(SELF, 0o755) is not None
-    except ConfigError:
-        trusted = False
-    if not trusted:
+    if not is_trusted(SELF, 0o755):
         say(f"error: pairing runs only from the installed, root-owned verifier ({INSTALLED}), "
             "never from a checkout")
         return CONFIG
