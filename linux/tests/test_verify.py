@@ -1645,6 +1645,76 @@ class ProcessTest(Fixture):
             self.assertEqual(done.stderr, b"")
 
 
+class BackUpTest(Fixture):
+    """--back-up: one new backup folder, from the installed copy only."""
+
+    def setUp(self):
+        super().setUp()
+        self.installed = self.root / tp.INSTALLED.relative_to("/")
+        self.installed.parent.mkdir(parents=True, exist_ok=True)
+        for directory in self.installed.relative_to(self.root).parents:
+            (self.root / directory).chmod(0o755)
+        self.installed.write_bytes(b"#!/usr/bin/python3 -I\n# the old verifier\n")
+        self.installed.chmod(0o755)
+        self.pam_file = self.root / "etc" / "pam.d" / "sudo"
+        self.pam_file.parent.mkdir(parents=True)
+        self.pam_file.write_text("#%PAM-1.0\n")
+        self.pam_file.chmod(0o644)
+        self.backups = self.root / "var" / "lib" / "tinytouch" / "backup"
+        for patch in (mock.patch.object(tp, "geteuid", lambda: 0),
+                      mock.patch.object(tp, "SELF", self.installed)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def back_up(self, *paths, env=None):
+        return self.run_main("--back-up", *map(str, paths), env={} if env is None else env)
+
+    def test_saves_each_file_with_its_mode_in_one_new_folder(self):
+        self.assertEqual(self.back_up(self.installed, self.pam_file), 0)
+        folders = list(self.backups.iterdir())
+        self.assertEqual(len(folders), 1)
+        folder = folders[0]
+        self.assertRegex(folder.name, r"^\d{8}T\d{6}Z$")
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        for original in (self.installed, self.pam_file):
+            copy = folder / original.name
+            self.assertEqual(copy.read_bytes(), original.read_bytes())
+            self.assertEqual(stat.S_IMODE(copy.stat().st_mode),
+                             stat.S_IMODE(original.stat().st_mode))
+            self.assertIn(f"Saved {original} as {copy}", self.out)
+
+    def test_a_second_backup_gets_its_own_folder(self):
+        self.assertEqual(self.back_up(self.pam_file), 0)
+        self.assertEqual(self.back_up(self.pam_file), 0)
+        self.assertEqual(len(list(self.backups.iterdir())), 2)
+
+    def test_missing_files_are_noted_and_skipped(self):
+        missing = self.root / "usr" / "local" / "lib" / "tinytouch" / "pam.d" / "other"
+        self.assertEqual(self.back_up(missing, self.pam_file), 0)
+        self.assertIn(f"{missing} does not exist", self.out)
+        self.assertEqual([p.name for p in next(self.backups.iterdir()).iterdir()], ["sudo"])
+        subprocess.run(["rm", "-rf", str(self.backups)])
+        self.assertEqual(self.back_up(missing), 0)
+        self.assertFalse(self.backups.exists())
+
+    def test_refusals_write_nothing(self):
+        link = self.tmp / "link"
+        link.symlink_to(self.pam_file)
+        other = self.tmp / "sudo"
+        other.write_text("x")
+        cases = {"relative": ["etc/pam.d/sudo"], "symlink": [link], "directory": [self.tmp],
+                 "same name twice": [self.pam_file, other]}
+        for name, paths in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.back_up(*paths), 4)
+        with mock.patch.object(tp, "geteuid", lambda: 1000):
+            self.assertEqual(self.back_up(self.pam_file), 4)
+        with mock.patch.object(tp, "SELF", LINUX / "tinytouch_piv.py"):
+            self.assertEqual(self.back_up(self.pam_file), 4)
+        self.assertEqual(self.back_up(self.pam_file, env=self.env), 4)  # never under PAM
+        self.assertFalse(self.backups.exists())
+
+
 class EnrolTest(Fixture):
     def setUp(self):
         super().setUp()

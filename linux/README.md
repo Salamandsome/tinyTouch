@@ -110,15 +110,27 @@ key paired with your user. The password always works too. Needs `python-pyscard`
 ### Install
 
 Root runs the verifier, so it is installed as a root-owned copy outside this checkout; it never
-runs from the checkout as root.
+runs from the checkout as root. The first time:
 
     sudo install -d -m 0755 /usr/local/lib/tinytouch /usr/local/lib/tinytouch/pam.d /etc/tinytouch /etc/tinytouch/keys
     sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify
     sudo install -m 0644 linux/tinytouch_serial.py /usr/local/lib/tinytouch/
     sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
 
-Repeat the install lines above after updating the checkout. `pam.d/` is the verifier's own PAM
-directory, used only by the lock screen (below).
+`pam.d/` is the verifier's own PAM directory, used only by the lock screen (below). To update
+the installed copy after updating the checkout, install the new verifier beside the old one,
+let it save the installed files in a backup folder (Backups, below), then move it into place,
+which `sudo` running meanwhile sees as one file or the other, never half of one:
+
+    sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify.new
+    sudo /usr/local/lib/tinytouch/tinytouch-verify.new --back-up /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/tinytouch_serial.py /usr/local/lib/tinytouch/pam.d/tinytouch-faillock /usr/local/lib/tinytouch/pam.d/other
+    sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify
+    sudo install -d -m 0755 /usr/local/lib/tinytouch/pam.d
+    sudo install -m 0644 linux/tinytouch_serial.py /usr/local/lib/tinytouch/
+    sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
+
+To go back, copy the saved files from the backup folder that `--back-up` printed over the
+installed ones (`sudo cp -p`), and check each with `cmp` against its saved copy.
 
 ### Pair
 
@@ -144,6 +156,8 @@ To try it without touching PAM (exit status 0 means verified):
 
 A file this setup replaces is first copied into a new backup folder,
 `/var/lib/tinytouch/backup/<UTC time>/`, readable by root only, and kept until you delete it.
+The installed verifier makes it: `sudo /usr/local/lib/tinytouch/tinytouch-verify --back-up FILE...`
+saves each file there with its mode, and prints where each copy went.
 
 ### The sudo PAM file
 
@@ -154,7 +168,7 @@ leaves its new version beside it as `sudo.pacnew`, and `pacman -Qkk sudo` report
 Before changing it, open a root shell in another terminal (`sudo -i`) and keep it open until
 `sudo` has been tried in a new terminal. Save the current file in a backup folder:
 
-    sudo sh -c 'd=/var/lib/tinytouch/backup/$(date -u +%Y%m%dT%H%M%SZ) && install -d -m 0700 "$d" && cp -p /etc/pam.d/sudo "$d/sudo" && echo "$d"'
+    sudo /usr/local/lib/tinytouch/tinytouch-verify --back-up /etc/pam.d/sudo
 
 Then add the lines of `linux/pam/sudo` after the file's first line, `#%PAM-1.0`:
 

@@ -75,13 +75,15 @@ class PathTest(unittest.TestCase):
 
     def test_readme_names_the_installed_verifier(self):
         self.assertIn(str(tp.INSTALLED), README)
-        for path in re.findall(r"[\w/.-]*/" + re.escape(tp.INSTALLED.name) + r"\b", README):
+        absolute = r"(?<![\w/.>-])/[\w/.-]*/"  # not "<backup folder>/..."
+        for path in re.findall(absolute + re.escape(tp.INSTALLED.name) + r"\b", README):
             self.assertEqual(path, str(tp.INSTALLED))
         for path in re.findall(r"(?<![\w/.-])/(?!var/)[\w/.-]*lib/tinytouch\b[\w/.-]*", README):
             self.assertTrue(path.startswith(str(tp.INSTALLED.parent)), path)
 
     def test_readme_names_the_key_and_backup_folders(self):
         self.assertIn(f"{tp.KEY_DIR}/", README)
+        self.assertNotIn("date -u", README)  # backup folders come from the verifier alone
         self.assertIn(f"`{tp.BACKUP_ROOT}/<UTC time>/`", README)
         for path in re.findall(r"/var/lib/tinytouch\b[\w/.-]*", README):
             self.assertIn(path.rstrip("/"), (str(tp.BACKUP_ROOT), str(tp.BACKUP_ROOT.parent)))

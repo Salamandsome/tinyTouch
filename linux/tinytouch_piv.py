@@ -9,6 +9,7 @@ verified; any other exit sends PAM on to the password.
 
     tinytouch-verify [--timeout S]          from PAM: wait S seconds (0: until PAM goes away)
     tinytouch-verify --enrol --user NAME    as root: pair the attached tinyTouch with NAME
+    tinytouch-verify --back-up FILE...      as root: save copies in a new backup folder
 
 Installed root-owned as INSTALLED (below); see linux/README.md.
 """
@@ -1356,8 +1357,9 @@ def write_atomically(path: Path, data: bytes, mode: int) -> None:
         os.close(directory)
 
 
-def back_up(path: Path) -> Path:
-    """A copy of `path` under BACKUP_ROOT/<UTC timestamp>/keys/ (root 0700)."""
+def back_up(paths: list[Path], under: str = "") -> Path:
+    """Copies of `paths`, each with its permission bits, in a new backup folder
+    BACKUP_ROOT/<UTC timestamp>/ (root 0700), under `under` if given; the folder."""
     make_dirs(BACKUP_ROOT, 0o700)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     for suffix in [""] + [f"-{n}" for n in range(1, 100)]:
@@ -1367,11 +1369,52 @@ def back_up(path: Path) -> Path:
         except FileExistsError:
             continue
         os.chmod(folder, 0o700)
-        (folder / "keys").mkdir(mode=0o700)
-        copy = folder / "keys" / path.name
-        write_atomically(copy, path.read_bytes(), 0o600)
-        return copy
+        target = folder / under if under else folder
+        if under:
+            target.mkdir(mode=0o700)
+        for path in paths:
+            write_atomically(target / path.name, path.read_bytes(),
+                             stat.S_IMODE(os.stat(path).st_mode) & 0o777)
+        return folder
     raise OSError(errno.EEXIST, "no free backup folder")
+
+
+def back_up_files(names: list[str]) -> int:
+    """--back-up, run only as the installed copy: save the files root is about to replace (the
+    installed verifier, a PAM file). A file that does not exist is noted and skipped."""
+    if geteuid() != 0:
+        say(f"error: backups go to {BACKUP_ROOT}; run it as root")
+        return CONFIG
+    try:
+        trusted = read_trusted(SELF, 0o755) is not None
+    except ConfigError:
+        trusted = False
+    if not trusted:
+        say("error: backups are made only by an installed, root-owned verifier, never from a "
+            "checkout")
+        return CONFIG
+    paths, present = [Path(name) for name in names], []
+    for path in paths:
+        if not path.is_absolute():
+            say(f"error: {path} is not an absolute path")
+            return CONFIG
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            say(f"{path} does not exist; nothing to save")
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            say(f"error: {path} is not a regular file")
+            return CONFIG
+        present.append(path)
+    if len({path.name for path in present}) != len(present):
+        say("error: two files have the same name; back them up separately")
+        return CONFIG
+    if present:
+        folder = back_up(present)
+        for path in present:
+            say(f"Saved {path} as {folder / path.name}")
+    return OK
 
 
 def enrol(name: str | None, timeout: float) -> int:
@@ -1443,7 +1486,8 @@ def enrol(name: str | None, timeout: float) -> int:
         path = KEY_DIR / f"{name}.pem"
         make_dirs(KEY_DIR, 0o755)
         if path.exists():
-            say(f"Backed up the previous key file to {back_up(path)}")
+            copy = back_up([path], "keys") / "keys" / path.name
+            say(f"Backed up the previous key file to {copy}")
         write_atomically(path, key.public_bytes(serialization.Encoding.PEM,
                                                 serialization.PublicFormat.SubjectPublicKeyInfo),
                          0o644)
@@ -1494,6 +1538,8 @@ def parser() -> Parser:
     top.add_argument("--enrol", action="store_true",
                      help="as root: pair the attached tinyTouch with --user")
     top.add_argument("--user", help="the user to pair (with --enrol)")
+    top.add_argument("--back-up", nargs="+", metavar="FILE",
+                     help="as root: save copies of FILEs in a new backup folder")
     top.add_argument("--help", action="store_true", help="show this help")
     return top
 
@@ -1511,6 +1557,10 @@ def main(argv: list[str], env: dict, *, guarded: bool = False) -> int:
         if args.help:
             print(parser().format_help(), end="", flush=True)
             return PASSWORD if "PAM_TYPE" in env else OK  # never a success under PAM
+        if args.back_up:
+            if "PAM_TYPE" in env:
+                return CONFIG
+            return back_up_files(args.back_up)
         if args.enrol:
             timeout = ENROL_TIMEOUT if args.timeout is None else args.timeout
             if guarded:
