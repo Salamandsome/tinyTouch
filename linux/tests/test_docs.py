@@ -2,7 +2,10 @@
 reader needs is checked against it."""
 
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -52,6 +55,70 @@ class PamTextTest(unittest.TestCase):
             with self.subTest(service=name):
                 self.assertIn(f"linux/pam/{name}", README)
         self.assertIn("linux/pam.d/", README)
+
+    def test_each_pam_edit_is_guarded(self):
+        # Run from the wrong directory, twice, or with a missed anchor, no edit may go through.
+        edits = [line for line in code_lines(README)
+                 if "linux/pam/" in line and ("sed " in line or "install " in line)
+                 and "/etc/pam.d/" in line]
+        self.assertEqual(len(edits), len(pam_files()))
+        for line in edits:
+            name = re.search(r"linux/pam/([\w.-]+)", line)[1]
+            with self.subTest(service=name):
+                self.assertIn(f"test -r linux/pam/{name};", line)
+                self.assertRegex(line, rf"grep -q {re.escape(tp.INSTALLED.name)} "
+                                       rf"(/etc/pam.d/{name} \|\||\"\$t\";)")
+
+    def run_edit(self, name: str, cwd: Path, root: Path) -> int:
+        """The README's command for `name`, with /etc/pam.d and /usr/lib/pam.d under `root`
+        and without sudo."""
+        line = next(line for line in code_lines(README) if f"linux/pam/{name}" in line
+                    and "/etc/pam.d/" in line and ("sed " in line or "install " in line))
+        line = line.replace("/etc/pam.d/", f"{root}/etc/").replace("/usr/lib/pam.d/",
+                                                                     f"{root}/usr/")
+        self.assertTrue(line.startswith("sudo sh -c "), line)
+        return subprocess.run(line[len("sudo "):], shell=True, cwd=cwd, timeout=30,
+                              capture_output=True).returncode
+
+    def test_pam_edits_work_once_and_only_from_the_checkout(self):
+        stock = {"sudo": "#%PAM-1.0\nauth\t\tinclude\t\tsystem-auth\n",
+                 "polkit-1": "#%PAM-1.0\n\nauth       include      system-auth\n",
+                 "kde-fingerprint": "#%PAM-1.0\n\nauth       required   pam_shells.so\n"
+                                    "auth       requisite  pam_nologin.so\n"
+                                    "auth       requisite  pam_faillock.so      preauth\n"}
+        installed = {"sudo": "etc", "polkit-1": "usr", "kde-fingerprint": "usr"}
+        for name, text in stock.items():
+            with self.subTest(service=name):
+                root = Path(tempfile.mkdtemp(prefix="tinytouch-readme-"))
+                self.addCleanup(shutil.rmtree, root)
+                (root / "etc").mkdir()
+                (root / "usr").mkdir()
+                (root / installed[name] / name).write_text(text)
+                target = root / "etc" / name
+                ours = (PAM_DIR / name).read_text()
+                self.assertNotEqual(self.run_edit(name, root, root), 0)  # not the checkout
+                if installed[name] == "etc":
+                    self.assertEqual(target.read_text(), text)
+                else:
+                    self.assertFalse(target.exists())
+                self.assertEqual(self.run_edit(name, LINUX.parent, root), 0)
+                edited = target.read_text()
+                self.assertEqual(edited.count(ours), 1)
+                anchor = "pam_nologin.so\n" if name == "kde-fingerprint" else "#%PAM-1.0\n"
+                self.assertIn(anchor + ours, edited)
+                self.assertEqual(edited.replace(ours, "", 1), text)
+                self.run_edit(name, LINUX.parent, root)  # again: nothing changes
+                self.assertEqual(target.read_text(), edited)
+        with self.subTest("missed anchor"):
+            root = Path(tempfile.mkdtemp(prefix="tinytouch-readme-"))
+            self.addCleanup(shutil.rmtree, root)
+            (root / "etc").mkdir()
+            (root / "usr").mkdir()
+            (root / "usr" / "kde-fingerprint").write_text("#%PAM-1.0\nauth required pam_env.so\n")
+            self.assertNotEqual(self.run_edit("kde-fingerprint", LINUX.parent, root), 0)
+            self.assertFalse((root / "etc" / "kde-fingerprint").exists())
+            self.assertEqual(sorted(p.name for p in root.rglob("*")), ["etc", "kde-fingerprint",
+                                                                      "usr"])
 
     def test_own_pam_directory_holds_the_faillock_service(self):
         self.assertEqual(sorted(pam_files(OWN_PAM_DIR)), sorted([tp.FAILLOCK_SERVICE, "other"]))

@@ -178,9 +178,12 @@ Before changing it, open a root shell in another terminal (`sudo -i`) and keep i
 
     sudo /usr/local/lib/tinytouch/tinytouch-verify --back-up /etc/pam.d/sudo
 
-Then add the lines of `linux/pam/sudo` after the file's first line, `#%PAM-1.0`:
+Then, from the checkout's root, add the lines of `linux/pam/sudo` after the file's first line,
+`#%PAM-1.0`. The command stops if `linux/pam/sudo` is not there to read (another directory) and
+does nothing if the file already runs the verifier; `grep` then shows the lines in place:
 
-    sudo sed -i '1r linux/pam/sudo' /etc/pam.d/sudo
+    sudo sh -c 'set -e; test -r linux/pam/sudo; grep -q tinytouch-verify /etc/pam.d/sudo || sed -i "1r linux/pam/sudo" /etc/pam.d/sudo'
+    grep -Fxf linux/pam/sudo /etc/pam.d/sudo
 
 These two lines:
 
@@ -287,10 +290,11 @@ polkit asks for authentication in a dialog, through its PAM service `polkit-1`: 
 Keep a root shell open (`sudo -i`) until a polkit dialog has been tried: `run0` goes through
 polkit too, so it is no way back if this goes wrong. polkit's own file is
 `/usr/lib/pam.d/polkit-1`; a file of the same name in `/etc/pam.d` takes its place, and a stock
-system has none. Write it as polkit's file with the lines of `linux/pam/polkit-1` after its first
-line (the command does nothing if `/etc/pam.d/polkit-1` exists):
+system has none. From the checkout's root, write it as polkit's file with the lines of
+`linux/pam/polkit-1` after its first line. The command does nothing if `/etc/pam.d/polkit-1`
+exists, and installs nothing unless `linux/pam/polkit-1` could be read and its lines went in:
 
-    sudo sh -c 'set -e; test ! -e /etc/pam.d/polkit-1; t=$(mktemp); sed "1r linux/pam/polkit-1" /usr/lib/pam.d/polkit-1 > "$t"; install -m 0644 "$t" /etc/pam.d/polkit-1; rm "$t"'
+    sudo sh -c 'set -e; test -r linux/pam/polkit-1; test ! -e /etc/pam.d/polkit-1; t=$(mktemp); trap "rm -f $t" EXIT; sed "1r linux/pam/polkit-1" /usr/lib/pam.d/polkit-1 > "$t"; grep -q tinytouch-verify "$t"; install -m 0644 "$t" /etc/pam.d/polkit-1'
     diff /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1
 
 `diff` shows the two added lines:
@@ -354,11 +358,12 @@ password.
 Keep a root shell open on a text console (Ctrl-Alt-F3) while trying it: if the lock screen
 misbehaves, `loginctl unlock-session` there unlocks it. Bring the desktop back to the front for
 each try, as pcscd serves only the session in front. `/usr/lib/kscreenlocker_greet --testing`
-shows the lock screen in a window, without locking. Write `/etc/pam.d/kde-fingerprint` as
-Plasma's file with the line of `linux/pam/kde-fingerprint` after its `pam_nologin.so` line (the
-command does nothing if the file exists):
+shows the lock screen in a window, without locking. From the checkout's root, write
+`/etc/pam.d/kde-fingerprint` as Plasma's file with the line of `linux/pam/kde-fingerprint` after
+its `pam_nologin.so` line. The command does nothing if the file exists, and installs nothing
+unless `linux/pam/kde-fingerprint` could be read and its line went in after that anchor:
 
-    sudo sh -c 'set -e; test ! -e /etc/pam.d/kde-fingerprint; t=$(mktemp); sed "/pam_nologin\.so/r linux/pam/kde-fingerprint" /usr/lib/pam.d/kde-fingerprint > "$t"; install -m 0644 "$t" /etc/pam.d/kde-fingerprint; rm "$t"'
+    sudo sh -c 'set -e; test -r linux/pam/kde-fingerprint; test ! -e /etc/pam.d/kde-fingerprint; t=$(mktemp); trap "rm -f $t" EXIT; sed "/pam_nologin\.so/r linux/pam/kde-fingerprint" /usr/lib/pam.d/kde-fingerprint > "$t"; grep -q tinytouch-verify "$t"; install -m 0644 "$t" /etc/pam.d/kde-fingerprint'
     diff /usr/lib/pam.d/kde-fingerprint /etc/pam.d/kde-fingerprint
 
 `diff` shows the one added line:
