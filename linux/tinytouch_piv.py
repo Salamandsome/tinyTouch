@@ -7,10 +7,10 @@ an enrolled finger touches the sensor, checks the signature against the public k
 the user, and checks that the card's window was a touch's (see await_touch). Exit 0 means
 verified; any other exit sends PAM on to the password.
 
-    tinytouch-verify [--timeout S]          from PAM (S=10 for sudo; 0 waits until PAM goes)
+    tinytouch-verify [--timeout S]          from PAM: wait S seconds (0: until PAM goes away)
     tinytouch-verify --enrol --user NAME    as root: pair the attached tinyTouch with NAME
 
-Installed root-owned as /usr/local/lib/tinytouch/tinytouch-verify; see linux/README.md.
+Installed root-owned as INSTALLED (below); see linux/README.md.
 """
 
 import os
@@ -68,6 +68,10 @@ OK, PASSWORD, ABSENT, NO_KEY, CONFIG, BAD_SIGNATURE, INTERNAL = 0, 1, 2, 3, 4, 5
 RESULTS = {OK: "ok", PASSWORD: "password", ABSENT: "absent", NO_KEY: "no_key",
            CONFIG: "config", BAD_SIGNATURE: "bad_signature", INTERNAL: "internal"}
 
+# The installed copy, the only one root runs (step 6 moves it); its name is the log identifier.
+INSTALLED = Path("/usr/local/lib/tinytouch/tinytouch-verify")
+IDENT = INSTALLED.name
+
 # Where the verifier looks; tests point these at temporary copies.
 SYS_ROOT = Path("/sys")
 KEY_DIR = Path("/etc/tinytouch/keys")
@@ -80,7 +84,10 @@ SELF = Path(__file__)
 TRUSTED_ROOT = Path("/")  # every directory from here down to a trusted file is checked
 TRUSTED_UID = 0
 POLL = 0.25  # seconds between challenges: about four a second within the firmware's 10 s window
+READER_POLL = 0.25  # seconds between looks for the reader while pcscd brings it up
 READER_WAIT = 2.0  # pcscd runs --auto-exit, so it often starts cold for this call
+DEFAULT_TIMEOUT = 10.0  # seconds, when the PAM line gives no --timeout
+WATCHDOG_MARGIN = 5  # seconds the watchdog allows past the wait before it kills the verifier
 ENROL_TIMEOUT = 30.0
 scard = None  # smartcard.scard, imported once the environment is empty
 geteuid = os.geteuid
@@ -105,6 +112,12 @@ KEY_FILE_LIMIT = 65536
 PEM_BLOCK = re.compile(rb"-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----")
 PR_SET_PDEATHSIG = 1
 
+# What the user is shown (pam_exec passes each line to the application).
+PROMPT = "Touch tinyTouch to approve {label}."
+PROMPT_ENTER = "Touch tinyTouch to approve {label}, or press Enter for password."
+PAIR_PROMPT = "Touch tinyTouch to pair it with {user}."
+STALE = "An earlier touch was ignored; touch again."
+
 
 class ConfigError(Exception):
     """A key file or directory that is not safely root-owned, or a key that is not RSA-2048."""
@@ -126,10 +139,18 @@ class Malformed(Exception):
     """The card answered outside what this firmware sends."""
 
 
+class NotFound(Exception):
+    """No tinyTouch with an enrolled key: the exit code and the logged reason."""
+
+    def __init__(self, code: int, reason: str):
+        super().__init__(reason)
+        self.code, self.reason = code, reason
+
+
 # Logging: authpriv, one key=value line per run. Never the nonce, the signature or a key.
 
 def write_log(priority: int, line: str) -> None:
-    syslog.openlog("tinytouch-verify", syslog.LOG_PID, syslog.LOG_AUTHPRIV)
+    syslog.openlog(IDENT, syslog.LOG_PID, syslog.LOG_AUTHPRIV)
     syslog.syslog(priority, line)
 
 
@@ -164,7 +185,7 @@ def guard(timeout: float) -> None:
     signal.signal(signal.SIGTERM, on_term)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM, signal.SIGTERM})
     if timeout:
-        signal.alarm(math.ceil(timeout) + 5)
+        signal.alarm(math.ceil(timeout) + WATCHDOG_MARGIN)
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
     if getppid() != parent or parent == 1:  # it died before prctl took effect
@@ -510,9 +531,9 @@ def wait_for_readers(context: int, seconds: float) -> None:
 
 
 def find_card(context: int, keys: dict[bytes, rsa.RSAPublicKey],
-              deadline: float) -> tuple[Card, bytes] | int:
-    """The tinyTouch whose 9A key is enrolled; NO_KEY if every tinyTouch reader holds another
-    key, ABSENT if none answered before `deadline`."""
+              deadline: float) -> tuple[Card, bytes]:
+    """The tinyTouch whose 9A key is enrolled. Raises NotFound: NO_KEY if every tinyTouch reader
+    holds another key, ABSENT if none answered before `deadline`."""
     mismatched: set[str] = set()
     while True:
         names = tinytouch_readers(context)
@@ -537,11 +558,11 @@ def find_card(context: int, keys: dict[bytes, rsa.RSAPublicKey],
             card.close()
             mismatched.add(name)
         if names and mismatched.issuperset(names):
-            return NO_KEY
+            raise NotFound(NO_KEY, "other_key")
         left = deadline - time.monotonic()
         if left <= 0:
-            return NO_KEY if mismatched else ABSENT
-        wait_for_readers(context, min(left, 0.25))
+            raise NotFound(NO_KEY, "other_key") if mismatched else NotFound(ABSENT, "reader")
+        wait_for_readers(context, min(left, READER_POLL))
 
 
 def challenge(card: Card, check_kind: bool) -> tuple[bytes, int, bytes, str | None]:
@@ -576,7 +597,7 @@ def challenge(card: Card, check_kind: bool) -> tuple[bytes, int, bytes, str | No
 
 
 class Waiter:
-    """The pause between challenges, about four a second, ended early by Enter on the tty, the
+    """The pause between challenges, every POLL seconds, ended early by Enter on the tty, the
     deadline, or PAM going away."""
 
     def __init__(self, tty: int | None, deadline: float, parent: int):
@@ -608,42 +629,66 @@ class Waiter:
         return None
 
 
+def judge(key: rsa.RSAPublicKey, nonce: bytes, reply: bytes, kind: str | None) -> tuple[int, str]:
+    """A signature given after a refusal: (OK, "verified") only if it is well-formed, verifies
+    with the enrolled key and came from a touch window (challenge); else (BAD_SIGNATURE, why)."""
+    if len(reply) != 264 or not reply.startswith(SIGNED_HEADER):
+        return BAD_SIGNATURE, "malformed"
+    try:
+        key.verify(reply[8:], nonce, padding.PKCS1v15(), hashes.SHA256())
+    except InvalidSignature:
+        return BAD_SIGNATURE, "bad_signature"
+    if kind == "auth":
+        return BAD_SIGNATURE, "auth_window"
+    if kind != "touch":
+        return BAD_SIGNATURE, "window_kind"
+    return OK, "verified"
+
+
+class Attempts:
+    """The challenges of one wait, under the fresh-touch rule. The first full challenge goes out
+    before the prompt: a signature then comes from a window opened earlier (a stray touch, the
+    CLI's AUTH) and is discarded. The probe must be full-size, because the firmware spends the
+    window before it checks the length. A signature counts only after the card has refused at
+    least once in this wait (a Retry is not a refusal), and only from a touch window (judge)."""
+
+    def __init__(self, card: Card, key: rsa.RSAPublicKey, note=lambda event: None):
+        self.card, self.key, self.note = card, key, note
+        self.refused = False
+        self.stale = False  # a signature came before any refusal
+
+    def next(self) -> tuple[int, str] | None:
+        """One challenge: None while there is nothing to accept (refused, busy, a stale window),
+        else (code, reason)."""
+        try:
+            nonce, sw, reply, kind = challenge(self.card, check_kind=self.refused)
+        except Retry:
+            return None
+        if sw == REFUSED:
+            self.refused = True
+            return None
+        if sw == DONE and not self.refused:
+            self.note("stale_window")
+            self.stale = True
+            return None
+        if sw == DONE:
+            return judge(self.key, nonce, reply, kind)
+        return BAD_SIGNATURE, "malformed"
+
+
 def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: str,
                 note=lambda event: None) -> tuple[int, str]:
-    """The fresh-touch rule. The first full challenge goes out before the prompt: a signature
-    then comes from a window opened earlier (a stray touch, the CLI's AUTH) and is discarded.
-    The probe must be full-size, because the firmware spends the window before it checks the
-    length. A signature counts only after the card has refused at least once in this run (a
-    Retry is not a refusal), and only from a touch window (challenge): an AUTH window with an
-    operation left is rejected as `auth_window`, one with none left, or a touch window whose 9D
-    operation someone else already used, as `window_kind`."""
-    refused = prompted = False
+    """Challenges until a signature, the end of the wait (Enter, the deadline) or PAM going
+    away; the prompt goes out after the first challenge (Attempts)."""
+    attempts = Attempts(card, key, note)
+    prompted = False
     while True:
-        try:
-            nonce, sw, reply, kind = challenge(card, check_kind=refused)
-        except Retry:
-            sw = None
-        if sw == REFUSED:
-            refused = True
-        elif sw == DONE and not refused:
-            note("stale_window")
-            if not prompted:
-                print("An earlier touch was ignored; touch again.", flush=True)
-        elif sw == DONE:
-            if len(reply) != 264 or not reply.startswith(SIGNED_HEADER):
-                return BAD_SIGNATURE, "malformed"
-            try:
-                key.verify(reply[8:], nonce, padding.PKCS1v15(), hashes.SHA256())
-            except InvalidSignature:
-                return BAD_SIGNATURE, "bad_signature"
-            if kind == "auth":
-                return BAD_SIGNATURE, "auth_window"
-            if kind != "touch":
-                return BAD_SIGNATURE, "window_kind"
-            return OK, "verified"
-        elif sw is not None:
-            return BAD_SIGNATURE, "malformed"
+        outcome = attempts.next()
+        if outcome:
+            return outcome
         if not prompted:
+            if attempts.stale:
+                print(STALE, flush=True)
             print(prompt, flush=True)  # a whole line, flushed: pam_exec reads lines
             prompted = True
         event = waiter.pause()
@@ -696,13 +741,12 @@ def verify(timeout: float, env: dict) -> int:
         card = None
         try:
             enrolled = {spki(k): k for k in keys}
-            found = find_card(context, enrolled, start + READER_WAIT)
-            if isinstance(found, int):
-                return finish(found, "reader" if found == ABSENT else "other_key")
-            card, der = found
+            try:
+                card, der = find_card(context, enrolled, start + READER_WAIT)
+            except NotFound as missing:
+                return finish(missing.code, missing.reason)
             label = service_label(service)
-            prompt = (f"Touch tinyTouch to approve {label}, or press Enter for password."
-                      if tty is not None else f"Touch tinyTouch to approve {label}.")
+            prompt = (PROMPT_ENTER if tty is not None else PROMPT).format(label=label)
             deadline = start + timeout if timeout else math.inf
             noted = set()
 
@@ -875,7 +919,7 @@ def back_up(path: Path) -> Path:
 
 def enrol(name: str | None, timeout: float) -> int:
     if geteuid() != 0:
-        say("error: pairing writes /etc/tinytouch/keys; run it as root")
+        say(f"error: pairing writes {KEY_DIR}; run it as root")
         return CONFIG
     if not name or not USER_NAME.fullmatch(name):
         say("error: --user needs a valid user name")
@@ -890,8 +934,8 @@ def enrol(name: str | None, timeout: float) -> int:
     except ConfigError:
         trusted = False
     if not trusted:
-        say("error: pairing runs only from the installed, root-owned verifier "
-            "(/usr/local/lib/tinytouch/tinytouch-verify), never from a checkout")
+        say(f"error: pairing runs only from the installed, root-owned verifier ({INSTALLED}), "
+            "never from a checkout")
         return CONFIG
     problems = device_problems()
     if problems:
@@ -911,7 +955,7 @@ def enrol(name: str | None, timeout: float) -> int:
         while not names and time.monotonic() < start + READER_WAIT:
             names = tinytouch_readers(context)
             if not names:
-                wait_for_readers(context, 0.25)
+                wait_for_readers(context, READER_POLL)
         if len(names) != 1:
             say("error: " + ("no tinyTouch smart card found (is pcscd set up?)" if not names
                              else "several tinyTouch smart cards; leave only one attached"))
@@ -934,7 +978,7 @@ def enrol(name: str | None, timeout: float) -> int:
             return OK
         key = serialization.load_der_public_key(der)
         waiter = Waiter(None, start + timeout if timeout else math.inf, getppid())
-        code, reason = await_touch(card, key, waiter, f"Touch tinyTouch to pair it with {name}.")
+        code, reason = await_touch(card, key, waiter, PAIR_PROMPT.format(user=name))
         if code != OK:
             say({"timeout": "error: no touch in time; nothing changed"}.get(
                 reason, f"error: the touch did not verify ({reason}); nothing changed"))
@@ -986,10 +1030,10 @@ def timeout_value(text: str) -> float:
 
 
 def parser() -> Parser:
-    top = Parser(prog="tinytouch-verify", add_help=False,
-                 description=__doc__.splitlines()[0])
+    top = Parser(prog=IDENT, add_help=False, description=__doc__.splitlines()[0])
     top.add_argument("--timeout", type=timeout_value, default=None,
-                     help="seconds to wait for a touch (default 10; 0: until PAM goes away)")
+                     help=f"seconds to wait for a touch (default {DEFAULT_TIMEOUT:g}; "
+                          "0: until PAM goes away)")
     top.add_argument("--enrol", action="store_true",
                      help="as root: pair the attached tinyTouch with --user")
     top.add_argument("--user", help="the user to pair (with --enrol)")
@@ -1015,7 +1059,7 @@ def main(argv: list[str], env: dict, *, guarded: bool = False) -> int:
             if guarded:
                 guard(timeout + 55 if timeout else 0)  # the serial STATUS may take 20 s
             return enrol(args.user, timeout)
-        timeout = 10.0 if args.timeout is None else args.timeout
+        timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
         if guarded:
             guard(timeout)
         return verify(timeout, env)
