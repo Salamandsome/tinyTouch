@@ -190,10 +190,11 @@ as an error. `--timeout` is the touch wait in seconds: the one place it is set.
   ends. A timeout or Enter never counts as a failed attempt, and a touch does not reset the
   count of wrong passwords.
 - `sudo` in an SSH session, and `sudo` with no terminal (`sudo -n`, scripts, background jobs),
-  never offer the touch: they go straight to the password, or fail. SSH logins are recognised by
-  their systemd login session, so the check is best-effort: a terminal multiplexer (tmux,
-  screen) started at the desk and attached over SSH runs in the desk's session and counts as
-  local.
+  never offer the touch: they go straight to the password, or fail. The verifier asks
+  systemd-logind whether its login session is remote (`sd_session_is_remote`); if that cannot be
+  answered, it counts as remote. The check is best-effort: a command that runs outside any login
+  session counts as local, and that includes every pane of tmux (even a tmux started over SSH)
+  and anything started with `systemd-run --user`.
 - If the verifier fails in any way, its watchdog kills it 5 seconds after its wait ends at the
   latest, or it exits when `sudo` is interrupted; either way the password prompt (or nothing,
   after Ctrl-C) follows.

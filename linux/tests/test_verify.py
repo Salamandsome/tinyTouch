@@ -5,6 +5,7 @@ smart-card module are the verifier's module-level names, patched here. Nothing t
 system or a device.
 """
 
+import errno
 import io
 import json
 import os
@@ -33,6 +34,7 @@ sys.path.insert(0, str(LINUX))
 import tinytouch_piv as tp  # noqa: E402
 import tinytouch_serial as ts  # noqa: E402
 from fake_device import FakeDevice, new_state  # noqa: E402
+from fake_libs import FakeSystemd  # noqa: E402
 from fake_pcsc import FakeCard, FakeScard, self_signed, shared_key, spki_pem  # noqa: E402
 from test_serial import ModemLines  # noqa: E402
 
@@ -80,11 +82,7 @@ class Fixture(unittest.TestCase):
         self.add_usb("1-1", "1d6b", "0002", "Linux", "xHCI Host Controller")
         (self.sys / "bus" / "usb" / "devices" / "usb1").mkdir()
         self.add_usb("1-4", "303a", "4001", "tinyTouch", "tinyTouch")
-        self.cgroup = self.tmp / "cgroup"
-        self.cgroup.write_text("0::/user.slice/user-1000.slice/session-4.scope\n")
-        self.sessions = self.tmp / "sessions"
-        self.sessions.mkdir()
-        (self.sessions / "4").write_text("UID=1000\nUSER=someone\nREMOTE=0\nTYPE=wayland\n")
+        self.systemd = FakeSystemd()
         self.proc = self.tmp / "proc"
         self.proc.mkdir()
         self.scard = FakeScard()
@@ -94,8 +92,8 @@ class Fixture(unittest.TestCase):
         patches = mock.patch.multiple(
             tp, SYS_ROOT=self.sys, KEY_DIR=self.keys, TRUSTED_ROOT=self.root,
             TRUSTED_UID=os.getuid(), BACKUP_ROOT=self.root / "var" / "lib" / "tinytouch" / "backup",
-            PROC=self.proc, PROC_CGROUP=self.cgroup, SESSIONS_DIR=self.sessions, POLL=0.01,
-            READER_WAIT=0.3, scard=self.scard, write_log=self.capture_log,
+            PROC=self.proc, POLL=0.01, READER_WAIT=0.3, scard=self.scard, systemd=self.systemd,
+            write_log=self.capture_log,
             getppid=lambda: self.parent)
         patches.start()
         self.addCleanup(patches.stop)
@@ -456,27 +454,51 @@ class RequestTest(Fixture):
                     self.assertEqual(self.scard.calls, [])
 
     def test_remote_session_never_prompts(self):
-        (self.sessions / "4").write_text("UID=1000\nREMOTE=1\nREMOTE_HOST=192.0.2.1\n")
+        self.systemd.remote = 1
         self.assertEqual(self.run_main(), 1)
         self.assertEqual(self.out, "")
         self.assertEqual(self.scard.calls, [])
-        self.assertIn("reason=remote", self.results()[-1])
+        self.assertEqual(self.systemd.calls, [("pid_get_session", 0), ("session_is_remote", b"4")])
+        self.assertIn("reason=remote ", self.results()[-1])
 
-    def test_unreadable_session_counts_as_remote(self):
-        (self.sessions / "4").unlink()
-        (self.sessions / "4").mkdir()
-        self.assertEqual(self.run_main(), 1)
-        self.assertEqual(self.scard.calls, [])
-
-    def test_no_login_session_is_local(self):
-        self.cgroup.write_text("0::/system.slice/polkit-agent-helper@1.service\n")
+    def test_local_session_gets_the_touch(self):
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
+        self.assertEqual(self.systemd.calls, [("pid_get_session", 0), ("session_is_remote", b"4")])
 
-    def test_session_ids_with_letters(self):
-        self.cgroup.write_text("0::/user.slice/user-1000.slice/session-c2.scope\n")
-        (self.sessions / "c2").write_text("REMOTE=1\n")
-        self.assertEqual(self.run_main(), 1)
+    def test_no_login_session_is_local(self):
+        self.systemd.session = None  # -ENODATA: polkit's helper, the lock screen, tmux panes
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.run_main("--timeout", "5"), 0)
+        self.assertEqual(self.systemd.calls, [("pid_get_session", 0)])
+
+    def test_errors_count_as_remote(self):
+        def missing_library():
+            raise OSError("libsystemd.so.0: cannot open shared object file")
+        cases = {"session lookup": ("session_error", -errno.ESRCH),
+                 "remote lookup": ("remote", -errno.ENXIO)}
+        for name, (field, value) in cases.items():
+            with self.subTest(name):
+                setattr(self.systemd, field, value)
+                self.assertEqual(self.run_main(), 1)
+                self.assertEqual(self.scard.calls, [])
+                self.assertIn("reason=remote_error", self.results()[-1])
+                setattr(self.systemd, field, FakeSystemd().__dict__[field])
+        with mock.patch.object(tp, "systemd", None), \
+                mock.patch.object(tp, "Systemd", missing_library):
+            self.assertEqual(self.run_main(), 1)
+        self.assertIn("reason=remote_error", self.results()[-1])
+
+    def test_resident_mode_refuses_a_remote_or_unknown_session(self):
+        for field, value, reason in (("remote", 1, "remote"), ("remote", -errno.EIO, "remote_error"),
+                                     ("session_error", -errno.ENOMEM, "remote_error")):
+            with self.subTest(reason=reason, field=field):
+                setattr(self.systemd, field, value)
+                self.assertEqual(self.run_main("--timeout", "0"), 4)
+                self.assertLess(self.elapsed, 0.05)
+                self.assertEqual(self.scard.calls, [])
+                self.assertIn(f"reason={reason} ", self.results()[-1])
+                setattr(self.systemd, field, FakeSystemd().__dict__[field])
 
     def test_sudo_needs_a_terminal(self):
         env = dict(self.env, PAM_SERVICE="sudo")
@@ -687,6 +709,15 @@ class SourceTest(unittest.TestCase):
         self.assertLessEqual(set(tinytouch.CHECKS), set(tp.DEVICE_CHECKS))
 
 
+class LibraryTest(unittest.TestCase):
+    """The ctypes bindings load; nothing here calls into them (that would ask the system)."""
+
+    def test_libsystemd(self):
+        sd = tp.Systemd()
+        for name in ("sd_pid_get_session", "sd_session_is_remote"):
+            self.assertIsNotNone(getattr(sd.lib, name).restype)
+
+
 class LogTest(Fixture):
     def test_no_secrets_and_no_control_characters(self):
         self.enrol_keys(self.card.key)
@@ -722,15 +753,17 @@ config = json.loads(sys.argv[1])
 sys.path[:0] = config["path"]
 import tinytouch_piv as tp
 env = tp.isolate()
+import fake_libs
 import fake_pcsc
 from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 key = serialization.load_pem_private_key(Path(config["key"]).read_bytes(), None)
 scard = fake_pcsc.FakeScard({"tinyTouch 00 00": fake_pcsc.FakeCard(key)})
 card = scard.card
-for name in ("SYS_ROOT", "KEY_DIR", "TRUSTED_ROOT", "PROC_CGROUP", "SESSIONS_DIR"):
+for name in ("SYS_ROOT", "KEY_DIR", "TRUSTED_ROOT"):
     setattr(tp, name, Path(config[name]))
 tp.TRUSTED_UID, tp.POLL, tp.scard = os.getuid(), 0.02, scard
+tp.systemd = fake_libs.FakeSystemd()
 tp.write_log = lambda priority, line: None
 event = config.get("event")
 
@@ -770,8 +803,7 @@ class ProcessTest(Fixture):
         self.marker = self.tmp / "stuck"
         config = {"path": [str(TESTS), str(LINUX)], "key": str(self.key_file), "argv": argv,
                   "event": event, "marker": str(self.marker), "SYS_ROOT": str(self.sys),
-                  "KEY_DIR": str(self.keys), "TRUSTED_ROOT": str(self.root),
-                  "PROC_CGROUP": str(self.cgroup), "SESSIONS_DIR": str(self.sessions)}
+                  "KEY_DIR": str(self.keys), "TRUSTED_ROOT": str(self.root)}
         return [sys.executable, "-c", DRIVER, json.dumps(config)], child_env(env or self.env)
 
     def test_nothing_reaches_stderr(self):

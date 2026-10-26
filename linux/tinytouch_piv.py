@@ -77,8 +77,6 @@ SYS_ROOT = Path("/sys")
 KEY_DIR = Path("/etc/tinytouch/keys")
 BACKUP_ROOT = Path("/var/lib/tinytouch/backup")
 PROC = Path("/proc")
-PROC_CGROUP = Path("/proc/self/cgroup")
-SESSIONS_DIR = Path("/run/systemd/sessions")
 DEV = "/dev"
 SELF = Path(__file__)
 TRUSTED_ROOT = Path("/")  # every directory from here down to a trusted file is checked
@@ -90,6 +88,7 @@ DEFAULT_TIMEOUT = 10.0  # seconds, when the PAM line gives no --timeout
 WATCHDOG_MARGIN = 5  # seconds the watchdog allows past the wait before it kills the verifier
 ENROL_TIMEOUT = 30.0
 scard = None  # smartcard.scard, imported once the environment is empty
+systemd = None  # Systemd, loaded on first use
 geteuid = os.geteuid
 getppid = os.getppid
 
@@ -204,24 +203,63 @@ def pam_user(env: dict) -> pwd.struct_passwd | None:
         return None
 
 
-def remote_session() -> bool:
-    """Whether this runs in a remote (SSH) login session, as pam_fprintd refuses: a touch at the
-    desk must not approve someone else's request. Unreadable state counts as remote."""
+class Systemd:
+    """The documented libsystemd calls the verifier makes, through ctypes (no callbacks, so
+    nothing needs writable and executable memory)."""
+
+    def __init__(self):
+        lib = ctypes.CDLL("libsystemd.so.0")
+        libc = ctypes.CDLL(None)
+        lib.sd_pid_get_session.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        lib.sd_pid_get_session.restype = ctypes.c_int
+        lib.sd_session_is_remote.argtypes = [ctypes.c_char_p]
+        lib.sd_session_is_remote.restype = ctypes.c_int
+        libc.free.argtypes = [ctypes.c_void_p]
+        libc.free.restype = None
+        self.lib, self.libc = lib, libc
+
+    def pid_get_session(self, pid: int) -> tuple[int, bytes | None]:
+        """sd_pid_get_session(3): (0, session id) or (a negative errno, None)."""
+        found = ctypes.c_void_p()
+        rc = self.lib.sd_pid_get_session(pid, ctypes.byref(found))
+        if rc < 0:
+            return rc, None
+        if not found.value:
+            return -errno.EIO, None
+        try:
+            return 0, ctypes.string_at(found.value)
+        finally:
+            self.libc.free(found)
+
+    def session_is_remote(self, session: bytes) -> int:
+        """sd_session_is_remote(3): positive if remote, 0 if not, a negative errno on error."""
+        return self.lib.sd_session_is_remote(session)
+
+
+def load_systemd() -> Systemd:
+    global systemd
+    if systemd is None:
+        systemd = Systemd()
+    return systemd
+
+
+def locality() -> str:
+    """"local", "remote" or "remote_error": whether this runs in a remote (SSH) login session,
+    which pam_fprintd refuses too, as a touch at the desk must not approve someone else's
+    request. Outside any login session counts as local (polkit's helper and the lock screen
+    run there, and so do tmux panes and `systemd-run --user`, which makes the check
+    best-effort); an error counts as remote."""
     try:
-        cgroup = PROC_CGROUP.read_text()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    # Best effort: an SSH login has its own logind session, but a multiplexer (tmux, screen)
-    # started at the desk and attached over SSH runs in the desk's session and counts as local.
-    found = re.search(r"/session-([A-Za-z0-9]+)\.scope(?:/|$)", cgroup, re.M)
-    if not found:
-        return False  # not in a login session (polkit's helper runs as a service)
-    try:
-        return "REMOTE=1" in (SESSIONS_DIR / found[1]).read_text().splitlines()
-    except OSError:
-        return True
+        sd = load_systemd()
+        rc, session = sd.pid_get_session(0)
+        if rc == -errno.ENODATA:
+            return "local"
+        if rc < 0:
+            return "remote_error"
+        rc = sd.session_is_remote(session)
+    except Exception:
+        return "remote_error"
+    return "local" if rc == 0 else "remote" if rc > 0 else "remote_error"
 
 
 def open_tty(path: str, user: pwd.struct_passwd) -> int | None:
@@ -719,8 +757,9 @@ def verify(timeout: float, env: dict) -> int:
     user = pam_user(env)
     if user is None:
         return finish(NO_KEY, "user")
-    if remote_session():
-        return finish(PASSWORD, "remote")
+    where = locality()
+    if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4 (see listen)
+        return finish(PASSWORD if timeout else CONFIG, where)
     tty = open_tty(tty_path, user) if tty_path else None
     try:
         # sudo without a terminal (sudo -n, a script) must not wait and take the next touch.
