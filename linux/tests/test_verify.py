@@ -1689,6 +1689,30 @@ class BackUpTest(Fixture):
         self.assertEqual(self.back_up(self.pam_file), 0)
         self.assertIn("Saved", self.out)
 
+    def test_a_failed_write_is_told_and_fails(self):
+        def full(path, data, mode):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        with mock.patch.object(tp, "write_atomically", full):
+            self.assertEqual(self.back_up(self.pam_file), tp.INTERNAL)
+        self.assertIn(f"error: could not write the backup in {self.backups}: "
+                      f"{os.strerror(errno.ENOSPC)}", self.out)
+        self.assertNotIn("Saved", self.out)
+
+    def test_a_symlink_swapped_in_after_a_look_is_refused(self):
+        # The file is opened without following a symlink, and checked through that descriptor,
+        # so a look at the path (here, one that lies) decides nothing.
+        link = self.root / "etc" / "pam.d" / "swapped"
+        link.symlink_to(self.installed)
+        real_lstat = os.lstat
+
+        def lying(path, *args, **kwargs):
+            return real_lstat(self.pam_file) if Path(path) == link else real_lstat(path, *args,
+                                                                                   **kwargs)
+        with mock.patch.object(tp.os, "lstat", lying):
+            self.assertEqual(self.back_up(link), 4)
+        self.assertIn(f"cannot save {link}: a symbolic link", self.out)
+        self.assertFalse(self.backups.exists())
+
     def test_a_second_backup_gets_its_own_folder(self):
         self.assertEqual(self.back_up(self.pam_file), 0)
         self.assertEqual(self.back_up(self.pam_file), 0)
@@ -1805,6 +1829,7 @@ class EnrolTest(Fixture):
             return real(src, dst)
         with mock.patch.object(tp.os, "replace", failing):
             self.assertEqual(self.pair(), 70)
+        self.assertIn(f"error: could not write {self.path}: disk full", self.out)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(sorted(p.name for p in self.keys.iterdir()), [self.path.name])
 

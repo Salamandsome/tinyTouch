@@ -1379,8 +1379,29 @@ def write_atomically(path: Path, data: bytes, mode: int) -> None:
         os.close(directory)
 
 
-def back_up(paths: list[Path], under: str = "") -> Path:
-    """Copies of `paths`, each with its permission bits, in a new backup folder
+def read_regular(path: Path) -> tuple[bytes, int]:
+    """The bytes and permission bits of a regular file, read through one descriptor opened
+    without following a symlink. FileNotFoundError if it does not exist; OSError if it is a
+    symlink (ELOOP) or not a regular file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks), stat.S_IMODE(info.st_mode)
+    finally:
+        os.close(fd)
+
+
+def failed(exc: OSError) -> str:
+    return "a symbolic link" if exc.errno == errno.ELOOP else exc.strerror or str(exc)
+
+
+def back_up(files: list[tuple[str, bytes, int]], under: str = "") -> Path:
+    """Copies of `files` (name, bytes, permission bits; read_regular) in a new backup folder
     BACKUP_ROOT/<UTC timestamp>/ (root 0700), under `under` if given; the folder."""
     make_dirs(BACKUP_ROOT, 0o700)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1394,9 +1415,8 @@ def back_up(paths: list[Path], under: str = "") -> Path:
         target = folder / under if under else folder
         if under:
             target.mkdir(mode=0o700)
-        for path in paths:
-            write_atomically(target / path.name, path.read_bytes(),
-                             stat.S_IMODE(os.stat(path).st_mode) & 0o777)
+        for name, data, mode in files:
+            write_atomically(target / name, data, mode & 0o777)
         return folder
     raise OSError(errno.EEXIST, "no free backup folder")
 
@@ -1411,26 +1431,30 @@ def back_up_files(names: list[str]) -> int:
         say("error: backups are made only by an installed, root-owned verifier, never from a "
             "checkout")
         return CONFIG
-    paths, present = [Path(name) for name in names], []
-    for path in paths:
+    present = []
+    for path in map(Path, names):
         if not path.is_absolute():
             say(f"error: {path} is not an absolute path")
             return CONFIG
         try:
-            info = os.lstat(path)
+            data, mode = read_regular(path)
         except FileNotFoundError:
             say(f"{path} does not exist; nothing to save")
             continue
-        if not stat.S_ISREG(info.st_mode):
-            say(f"error: {path} is not a regular file")
+        except OSError as exc:
+            say(f"error: cannot save {path}: {failed(exc)}")
             return CONFIG
-        present.append(path)
-    if len({path.name for path in present}) != len(present):
+        present.append((path, data, mode))
+    if len({path.name for path, _, _ in present}) != len(present):
         say("error: two files have the same name; back them up separately")
         return CONFIG
     if present:
-        folder = back_up(present)
-        for path in present:
+        try:
+            folder = back_up([(path.name, data, mode) for path, data, mode in present])
+        except OSError as exc:
+            say(f"error: could not write the backup in {BACKUP_ROOT}: {failed(exc)}")
+            return INTERNAL
+        for path, _, _ in present:
             say(f"Saved {path} as {folder / path.name}")
     return OK
 
@@ -1498,13 +1522,18 @@ def enrol(name: str | None, timeout: float) -> int:
                 reason, f"error: the touch did not verify ({reason}); nothing changed"))
             return code
         path = KEY_DIR / f"{name}.pem"
-        make_dirs(KEY_DIR, 0o755)
-        if path.exists():
-            copy = back_up([path], "keys") / "keys" / path.name
-            say(f"Backed up the previous key file to {copy}")
-        write_atomically(path, key.public_bytes(serialization.Encoding.PEM,
-                                                serialization.PublicFormat.SubjectPublicKeyInfo),
-                         0o644)
+        try:
+            make_dirs(KEY_DIR, 0o755)
+            if path.exists():
+                copy = back_up([(path.name, *read_regular(path))], "keys") / "keys" / path.name
+                say(f"Backed up the previous key file to {copy}")
+            write_atomically(path, key.public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo),
+                0o644)
+        except OSError as exc:
+            say(f"error: could not write {path}: {failed(exc)}; the previous key file, if any, "
+                "is unchanged")
+            return INTERNAL
         try:
             if not load_keys(name):
                 raise ConfigError("unreadable")

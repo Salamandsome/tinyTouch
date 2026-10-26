@@ -120,17 +120,25 @@ runs from the checkout as root. The first time:
 `pam.d/` is the verifier's own PAM directory, used only by the lock screen (below). To update
 the installed copy after updating the checkout, install the new verifier beside the old one,
 let it save the installed files in a backup folder (Backups, below), then move it into place,
-which `sudo` running meanwhile sees as one file or the other, never half of one:
+which `sudo` running meanwhile sees as one file or the other, never half of one. Each line runs
+only if the one before it worked:
 
-    sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify.new
-    sudo /usr/local/lib/tinytouch/tinytouch-verify.new --back-up /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/tinytouch_serial.py /usr/local/lib/tinytouch/pam.d/tinytouch-faillock /usr/local/lib/tinytouch/pam.d/other
-    sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify
-    sudo install -d -m 0755 /usr/local/lib/tinytouch/pam.d
-    sudo install -m 0644 linux/tinytouch_serial.py /usr/local/lib/tinytouch/
+    sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify.new && \
+    sudo /usr/local/lib/tinytouch/tinytouch-verify.new --back-up /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/tinytouch_serial.py /usr/local/lib/tinytouch/pam.d/tinytouch-faillock /usr/local/lib/tinytouch/pam.d/other && \
+    sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify && \
+    sudo install -d -m 0755 /usr/local/lib/tinytouch/pam.d && \
+    sudo install -m 0644 linux/tinytouch_serial.py /usr/local/lib/tinytouch/ && \
     sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
 
-To go back, copy the saved files from the backup folder that `--back-up` printed over the
-installed ones (`sudo cp -p`), and check each with `cmp` against its saved copy.
+To go back, put the saved verifier from the backup folder that `--back-up` printed in place the
+same way, through a `.new` copy and `mv` (copied over the installed one, a `sudo` started
+meanwhile could run half a file), and check it with `cmp` against its saved copy:
+
+    sudo install -m 0755 <backup folder>/tinytouch-verify /usr/local/lib/tinytouch/tinytouch-verify.new && \
+    sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify && \
+    sudo cmp <backup folder>/tinytouch-verify /usr/local/lib/tinytouch/tinytouch-verify
+
+The other saved files go back with `sudo install -m 0644`, each checked with `cmp` too.
 
 ### Pair
 
