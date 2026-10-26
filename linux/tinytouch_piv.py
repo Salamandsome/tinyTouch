@@ -15,13 +15,35 @@ Installed root-owned as INSTALLED (below); see linux/README.md.
 """
 
 import os
+import sys
+
+PR_SET_PDEATHSIG, PR_SET_DUMPABLE = 1, 4
 
 
-def isolate() -> dict:
+def resident_argv(argv: list[str]) -> bool:
+    """Whether `argv` asks for --timeout 0 (the last --timeout counts, as for argparse)."""
+    value = None
+    for at, arg in enumerate(argv):
+        if arg == "--timeout" and at + 1 < len(argv):
+            value = argv[at + 1]
+        elif arg.startswith("--timeout="):
+            value = arg.partition("=")[2]
+    try:
+        return value is not None and float(value) == 0
+    except ValueError:
+        return False
+
+
+def isolate(argv: list[str] | None = None) -> dict:
     """The first thing the program does. With `stdout`, pam_exec joins stderr to the pipe it
     shows the user, so fd 2 goes to /dev/null before anything can write a traceback there. The
     environment is emptied before any library reads it (libpcsclite honours PCSCLITE_CSOCK_NAME,
-    OpenSSL OPENSSL_CONF); the PAM_* values come back for the verifier's own use."""
+    OpenSSL OPENSSL_CONF); the PAM_* values come back for the verifier's own use. A listener
+    (--timeout 0) stops being dumpable here, before the imports that take most of its start-up;
+    guard() sets it again once the arguments are parsed."""
+    if resident_argv(sys.argv[1:] if argv is None else argv):
+        import ctypes
+        ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
     try:
         null = os.open(os.devnull, os.O_WRONLY)
         os.dup2(null, 2)
@@ -52,7 +74,6 @@ import re  # noqa: E402
 import select  # noqa: E402
 import signal  # noqa: E402
 import stat  # noqa: E402
-import sys  # noqa: E402
 import syslog  # noqa: E402
 import tempfile  # noqa: E402
 import termios  # noqa: E402
@@ -122,8 +143,6 @@ MAX_GET_RESPONSE = 8
 CERT_LIMIT, SIGNED_LIMIT = 4096, 512
 KEY_FILE_LIMIT = 65536
 PEM_BLOCK = re.compile(rb"-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----")
-PR_SET_PDEATHSIG, PR_SET_DUMPABLE = 1, 4
-
 # What the user is shown (pam_exec passes each line to the application).
 PROMPT = "Touch tinyTouch to approve {label}."
 PROMPT_ENTER = "Touch tinyTouch to approve {label}, or press Enter for password."
@@ -139,8 +158,10 @@ class ConfigError(Exception):
     """A key file or directory that is not safely root-owned, or a key that is not RSA-2048."""
 
 
-class ParentGone(Exception):
-    """PAM's process went away (Ctrl-C reaches sudo but not this setsid'd child)."""
+class ParentGone(BaseException):
+    """PAM's process went away (Ctrl-C reaches sudo but not this setsid'd child). Not an
+    Exception, so no handler meant for errors (a broken journal, a failed faillock check) can
+    swallow it and keep a verifier PAM no longer waits for."""
 
 
 class Retry(Exception):
@@ -1247,8 +1268,6 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
             if card is not None:
                 card.close()
             scard.SCardReleaseContext(context)
-    except ParentGone:
-        raise
     except Exception:
         prompt.close(INTERNAL, "internal")  # main logs it
         raise
@@ -1574,7 +1593,8 @@ def timeout_value(text: str) -> float:
 
 
 def parser() -> Parser:
-    top = Parser(prog=IDENT, add_help=False, description=__doc__.splitlines()[0])
+    top = Parser(prog=IDENT, add_help=False, allow_abbrev=False,  # as resident_argv reads it
+                 description=__doc__.splitlines()[0])
     top.add_argument("--timeout", type=timeout_value, default=None,
                      help=f"seconds to wait for a touch (default {DEFAULT_TIMEOUT:g}; "
                           "0: until PAM goes away)")

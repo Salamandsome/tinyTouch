@@ -14,6 +14,7 @@ class FakeSystemd:
         self.calls: list[tuple] = []
         self.journal: list[dict[str, str]] = []  # the entries sent
         self.journal_error: int | Exception = 0  # a negative errno to return, or to raise
+        self.interrupt: BaseException | None = None  # raised once, as a signal handler would
 
     def pid_get_session(self, pid: int) -> tuple[int, bytes | None]:
         self.calls.append(("pid_get_session", pid))
@@ -28,6 +29,9 @@ class FakeSystemd:
         return self.remote
 
     def journal_sendv(self, fields: list[bytes]) -> int:
+        if self.interrupt is not None:
+            interrupt, self.interrupt = self.interrupt, None
+            raise interrupt
         if isinstance(self.journal_error, Exception):
             raise self.journal_error
         if self.journal_error:
@@ -46,6 +50,6 @@ class FakePam:
     def authenticate(self, service: str, user: str, confdir, flags: int) -> int:
         self.calls.append((service, user, confdir, flags))
         result = self.results.pop(0) if self.results else 0
-        if isinstance(result, Exception):
+        if isinstance(result, BaseException):
             raise result
         return result

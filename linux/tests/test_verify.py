@@ -807,6 +807,22 @@ class ResidentTest(Fixture):
         self.assertEqual(self.run_main("--timeout", "5"), 0)
         self.assertEqual(self.pam.calls, [])
 
+    def test_pam_going_away_is_never_taken_for_an_error(self):
+        # SIGTERM (PAM's death) raises ParentGone wherever the listener is: inside the journal
+        # call or the faillock check, whose error handling must not swallow it.
+        for where in ("journal", "faillock"):
+            with self.subTest(where):
+                self.card.window = None
+                self.card.on_ga = {self.card.ga_count + 2: "touch",
+                                   self.card.ga_count + 6: "touch"}
+                if where == "journal":
+                    self.systemd.interrupt = tp.ParentGone()
+                else:
+                    self.pam.results = [tp.ParentGone()]
+                self.assertEqual(self.listen(), 1)
+                self.assertIn("reason=parent_gone", self.results()[-1])
+                self.assert_card_left_clean()
+
     def test_a_capped_listener_keeps_the_card_through_replugs(self):
         held, capped_at = [], []
         shares = lambda: sorted(self.scard.shares.values())  # noqa: E731
@@ -1209,7 +1225,8 @@ class KeyStoreTest(Fixture):
 class ArgumentsTest(Fixture):
     def test_bad_arguments_are_a_config_error(self):
         for argv in (["--timeout", "-1"], ["--timeout", "abc"], ["--timeout", "nan"],
-                     ["--timeout", "99999"], ["--frobnicate"], ["--timeout"]):
+                     ["--timeout", "99999"], ["--frobnicate"], ["--timeout"],
+                     ["--time", "0"]):  # no abbreviations: isolate() reads --timeout whole
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_main(*argv), 4)
                 self.assertEqual(self.out, "")
@@ -1230,6 +1247,8 @@ class SourceTest(unittest.TestCase):
     def test_isolation_comes_first(self):
         first_import = self.source.index("\nimport argparse")
         self.assertLess(self.source.index("ENV = isolate()"), first_import)
+        isolation = self.source[self.source.index("def isolate"):first_import]
+        self.assertIn("prctl(PR_SET_DUMPABLE, 0", isolation)
         body = self.source[self.source.index("def isolate"):]
         self.assertLess(body.index("os.dup2(null, 2)"), body.index("os.environ.clear()"))
         self.assertEqual(self.source.splitlines()[0], "#!/usr/bin/python3 -I")
@@ -1633,6 +1652,20 @@ class ProcessTest(Fixture):
             self.assertLess(time.monotonic(), deadline, "the verifier outlived its parent")
             time.sleep(0.02)
         self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
+
+    def test_a_listener_is_not_dumpable_from_its_first_statement(self):
+        # isolate() runs before the imports that take most of the start-up (SourceTest).
+        cases = {("--timeout", "0"): 0, ("--timeout=0",): 0, ("--timeout", "0.0"): 0,
+                 ("--timeout", "10"): 1, ("--timeout", "0", "--timeout", "10"): 1, (): 1,
+                 ("--timeout", "abc"): 1}
+        for argv, dumpable in cases.items():
+            with self.subTest(argv=argv):
+                script = (f"import sys; sys.path.insert(0, {str(LINUX)!r}); "
+                          f"import tinytouch_piv as tp; tp.isolate({list(argv)!r}); "
+                          "import ctypes; print(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))")
+                done = subprocess.run([sys.executable, "-c", script], env=child_env({}),
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(done.stdout.strip(), str(dumpable), done.stderr)
 
     def test_installed_program_isolates_itself(self):
         script = LINUX / "tinytouch_piv.py"
