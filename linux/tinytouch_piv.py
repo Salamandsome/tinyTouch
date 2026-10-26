@@ -114,8 +114,12 @@ PR_SET_PDEATHSIG = 1
 # What the user is shown (pam_exec passes each line to the application).
 PROMPT = "Touch tinyTouch to approve {label}."
 PROMPT_ENTER = "Touch tinyTouch to approve {label}, or press Enter for password."
+PROMPT_WAIT = "Touch tinyTouch or enter password to continue."
 PAIR_PROMPT = "Touch tinyTouch to pair it with {user}."
-STALE = "An earlier touch was ignored; touch again."
+STALE = "An earlier touch was ignored."  # put before the prompt, on its line
+NO_TOUCH = "Touch timed out. Enter password."
+NOT_AVAILABLE = "Touch failed. Enter password."
+LABELS = {"sudo": "sudo"}  # PAM service: what a touch approves, where the prompt names it
 
 
 class ConfigError(Exception):
@@ -760,22 +764,37 @@ class Attempts:
         return BAD_SIGNATURE, "malformed"
 
 
-def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: str,
+class Prompt:
+    """What a wait shows: its prompt once, after the first challenge, with a discarded earlier
+    touch told on the same line (a polkit dialog shows only its latest line); and with
+    `closing` (no terminal, where the password prompt that follows would say it), one line
+    when a wait that was shown ends without a verified touch."""
+
+    def __init__(self, text: str, closing: bool = False, shown=lambda: None):
+        self.text, self.closing, self.on_show = text, closing, shown
+        self.shown = False
+
+    def show(self, stale: bool) -> None:
+        print(f"{STALE} {self.text}" if stale else self.text, flush=True)  # pam_exec reads lines
+        self.shown = True
+        self.on_show()
+
+    def close(self, code: int, reason: str) -> None:
+        if self.shown and self.closing and code != OK and reason != "parent_gone":
+            print(NO_TOUCH if reason == "timeout" else NOT_AVAILABLE, flush=True)
+
+
+def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: Prompt,
                 note=lambda event: None) -> tuple[int, str]:
     """Challenges until a signature, the end of the wait (Enter, the deadline) or PAM going
-    away; the prompt goes out after the first challenge (Attempts), then note("waiting")."""
+    away; the prompt is shown after the first challenge (Attempts)."""
     attempts = Attempts(card, key, note)
-    prompted = False
     while True:
         outcome = attempts.next()
         if outcome:
             return outcome
-        if not prompted:
-            if attempts.stale:
-                print(STALE, flush=True)
-            print(prompt, flush=True)  # a whole line, flushed: pam_exec reads lines
-            prompted = True
-            note("waiting")
+        if not prompt.shown:
+            prompt.show(attempts.stale)
         event = waiter.pause()
         if event:
             return PASSWORD, event
@@ -784,7 +803,18 @@ def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: str,
 # Verification under PAM.
 
 def service_label(service: str) -> str:
+    if service in LABELS:
+        return LABELS[service]
     return service if re.fullmatch(r"[A-Za-z0-9._-]{1,32}", service) else "this request"
+
+
+def prompt_text(service: str, tty: bool, timeout: float) -> str:
+    label = service_label(service)
+    if tty:
+        return PROMPT_ENTER.format(label=label)
+    if timeout:
+        return PROMPT_WAIT
+    return PROMPT.format(label=label)
 
 
 def result_priority(code: int) -> int:
@@ -797,7 +827,11 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
     parent = getppid()
     service, tty_path = env.get("PAM_SERVICE", ""), env.get("PAM_TTY", "")
 
+    prompt = None
+
     def finish(code: int, reason: str, key: str = "") -> int:
+        if prompt:
+            prompt.close(code, reason)
         log("result", result_priority(code), **fields, result=RESULTS[code], reason=reason,
             key=key[:16], ms=int((time.monotonic() - start) * 1000))
         return code
@@ -811,6 +845,9 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
     if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4 (see listen)
         return finish(PASSWORD if timeout else CONFIG, where)
     tty = open_tty(tty_path, user) if tty_path else None
+    prompt = Prompt(prompt_text(service, tty is not None, timeout), closing=tty is None,
+                    shown=lambda: log("waiting", syslog.LOG_INFO, **fields, event="waiting",
+                                      timeout=f"{timeout:g}"))
     try:
         # sudo without a terminal (sudo -n, a script) must not wait and take the next touch.
         if service == "sudo" and tty is None:
@@ -834,16 +871,11 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
                 card, der = find_card(context, enrolled, start + READER_WAIT)
             except NotFound as missing:
                 return finish(missing.code, missing.reason)
-            label = service_label(service)
-            prompt = (PROMPT_ENTER if tty is not None else PROMPT).format(label=label)
             deadline = start + timeout if timeout else math.inf
             noted = set()
 
             def note(event: str) -> None:
-                if event == "waiting":
-                    log("waiting", syslog.LOG_INFO, **fields, event=event,
-                        timeout=f"{timeout:g}")
-                elif event not in noted:
+                if event not in noted:
                     noted.add(event)
                     log(event, syslog.LOG_WARNING, **fields, event=event, key=key_id(der)[:16])
 
@@ -860,6 +892,11 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
             if card is not None:
                 card.close()
             scard.SCardReleaseContext(context)
+    except ParentGone:
+        raise
+    except Exception:
+        prompt.close(INTERNAL, "internal")  # main logs it
+        raise
     finally:
         if tty is not None:
             os.close(tty)
@@ -1070,7 +1107,7 @@ def enrol(name: str | None, timeout: float) -> int:
             return OK
         key = serialization.load_der_public_key(der)
         waiter = Waiter(None, start + timeout if timeout else math.inf, getppid())
-        code, reason = await_touch(card, key, waiter, PAIR_PROMPT.format(user=name))
+        code, reason = await_touch(card, key, waiter, Prompt(PAIR_PROMPT.format(user=name)))
         if code != OK:
             say({"timeout": "error: no touch in time; nothing changed"}.get(
                 reason, f"error: the touch did not verify ({reason}); nothing changed"))

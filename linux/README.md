@@ -180,8 +180,8 @@ as an error. `--timeout` is the touch wait in seconds: the one place it is set.
   PAM returns. Press Enter to skip the wait. Anything typed while the touch line is shown is not
   echoed and is discarded: a password typed there must be typed again at the password prompt.
 - Device unplugged, or not paired with you: the password prompt appears at once.
-- A touch made before the prompt appeared is not used; the verifier says
-  `An earlier touch was ignored; touch again.` One touch approves one request.
+- A touch made before the prompt appeared is not used: the prompt then begins
+  `An earlier touch was ignored.` Touch again. One touch approves one request.
 - After a wrong password, `sudo` runs the stack again, so the touch is offered again for another
   wait.
 - A touch starts sudo's timestamp exactly as a password does: later `sudo` commands in the same
@@ -221,9 +221,9 @@ To remove everything: `rm -r /usr/local/lib/tinytouch /etc/tinytouch /var/lib/ti
 directory `/etc/tinytouch/pcsc-drivers`: undo the `pcscd` drop-in first, as in Smart card
 above, or keep that directory).
 
-If `sudo` stops working and no root shell is open: `run0` (systemd's own elevation, which uses
-polkit rather than sudo's PAM file) gives a root shell, as does logging in as root on a text
-console (Ctrl-Alt-F3) if root has a password.
+If `sudo` stops working and no root shell is open: `run0` (systemd's own elevation, which goes
+through polkit's PAM file rather than sudo's) gives a root shell, as does logging in as root on
+a text console (Ctrl-Alt-F3) if root has a password.
 
 ### Limits
 
@@ -249,6 +249,72 @@ console (Ctrl-Alt-F3) if root has a password.
 - Two prompts waiting at once (two terminals, or `sudo` and a polkit dialog) race for one touch:
   whichever asks first after the touch gets it.
 
+## Fingerprint for polkit
+
+polkit asks for authentication in a dialog, through its PAM service `polkit-1`: `pkexec`,
+`run0`, System Settings, Discover and every other KDE administration dialog. With the lines of
+`linux/pam/polkit-1` in that service, the dialog offers the touch too. Needs the sudo setup above
+(the installed verifier and pairing).
+
+### Install
+
+Keep a root shell open (`sudo -i`) until a polkit dialog has been tried: `run0` goes through
+polkit too, so it is no way back if this goes wrong. polkit's own file is
+`/usr/lib/pam.d/polkit-1`; a file of the same name in `/etc/pam.d` takes its place, and a stock
+system has none. Write it as polkit's file with the lines of `linux/pam/polkit-1` after its first
+line (the command does nothing if `/etc/pam.d/polkit-1` exists):
+
+    sudo sh -c 'set -e; test ! -e /etc/pam.d/polkit-1; t=$(mktemp); sed "1r linux/pam/polkit-1" /usr/lib/pam.d/polkit-1 > "$t"; install -m 0644 "$t" /etc/pam.d/polkit-1; rm "$t"'
+    diff /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1
+
+`diff` shows the two added lines:
+
+    auth       requisite    pam_faillock.so preauth
+    auth       sufficient   pam_exec.so quiet quiet_log stdout /usr/local/lib/tinytouch/tinytouch-verify --timeout 10
+
+They work as in sudo's file. There is no `seteuid`: polkit's helper runs PAM as root.
+
+### What happens
+
+- With the device plugged in and paired, the dialog's message reads
+  `Touch tinyTouch or enter password to continue.`, and the password field is
+  ready. A touch approves the action and the dialog closes. When the wait set by the line's
+  `--timeout` ends without a touch, the message becomes `Touch timed out. Enter password.`
+  and the password works; if the touch fails some other way (the device unplugged during the
+  wait, a signature that does not check out), it becomes
+  `Touch failed. Enter password.` The dialog shows one message at a time.
+- Device unplugged, or not paired with you: the usual password dialog, at once.
+- There is no Enter to skip the wait (polkit gives the verifier no terminal). A password typed
+  during the wait is kept and checked when the wait ends. Enter on an empty password field
+  during the wait counts as one wrong password, toward faillock too.
+- A touch made before the message appeared is not used: the message then begins
+  `An earlier touch was ignored.` Touch again.
+- Cancel closes the dialog, but its wait runs on to its end and grants nothing. Cancel counts as
+  one failed attempt toward faillock, as it does without tinyTouch. Each failed try (the dialog
+  allows three) starts a new wait. A dialog opened again, or a user switched in the dialog,
+  before an earlier wait ended may lose its first touch to that wait: touch again.
+- During a faillock lockout the dialog refuses the touch and the password alike until the
+  lockout ends.
+- polkit cannot tell where a request comes from, so `pkexec` or `run0` typed in an SSH session
+  waits for a touch at the desk too. The remote-session skip is a convenience, not a security
+  boundary: anyone with a shell as you can route a request to the desk, so polkit over SSH can
+  be approved by a touch.
+
+### Undo
+
+    sudo rm /etc/pam.d/polkit-1
+
+polkit then reads its own file again; `pacman -Qkk polkit` (as root) shows nothing altered. If
+polkit dialogs stop working and no root shell is open, `sudo` (its own PAM file) still works, and
+so does logging in as root on a text console (Ctrl-Alt-F3) if root has a password; `run0` does
+not, as it goes through polkit.
+
+### Troubleshooting
+
+polkit runs the PAM stack in a sandboxed service, `polkit-agent-helper@.service`. A PAM module
+that the sandbox blocks needs a drop-in, described in `polkit-agent-helper(8)`; the verifier
+needs none.
+
 ## Events, for trays
 
 The verifier sends each event to the journal with `SYSLOG_IDENTIFIER=tinytouch-verify` and
@@ -270,8 +336,8 @@ paired key's SHA-256), `MS` (the run's length) and `ERROR`. The events of one wa
 journal's `_PID`. If the journal cannot be reached, the line goes to syslog alone, without
 these fields. Events never hold the challenge, the signature or a key.
 
-Under `sudo` the verifier runs as root, so its events land in the system journal, which members
-of `wheel`, `adm` and `systemd-journal` can read, for example with
+Under `sudo` and polkit the verifier runs as root, so its events land in the system journal,
+which members of `wheel`, `adm` and `systemd-journal` can read, for example with
 `journalctl -f -t tinytouch-verify -o json`.
 
 ## Tests

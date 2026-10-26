@@ -81,9 +81,10 @@ class PathTest(unittest.TestCase):
 
 class TextTest(unittest.TestCase):
     def test_prompts_are_quoted_verbatim(self):
-        for text in (tp.PROMPT_ENTER.format(label=tp.service_label("sudo")), tp.STALE):
+        for text in (tp.PROMPT_ENTER.format(label=tp.service_label("sudo")), tp.PROMPT_WAIT,
+                     tp.STALE, tp.NO_TOUCH, tp.NOT_AVAILABLE):
             with self.subTest(text=text):
-                self.assertIn(f"`{text}`", README)
+                self.assertTrue(f"`{text}`" in README, text)
 
     def test_watchdog_margin_is_named_once(self):
         found = re.findall(r"(\d+) seconds after its wait ends", README)

@@ -39,8 +39,14 @@ from fake_pcsc import FakeCard, FakeScard, self_signed, shared_key, spki_pem  # 
 from test_serial import ModemLines  # noqa: E402
 
 USER = pwd.getpwuid(os.getuid()).pw_name
-PROMPT = "Touch tinyTouch to approve tinytouch-test."
 SUDO_PROMPT = "Touch tinyTouch to approve sudo, or press Enter for password."
+NO_TOUCH = "Touch timed out. Enter password."
+NOT_AVAILABLE = "Touch failed. Enter password."
+
+
+def prompt():
+    """The prompt of a wait without a terminal (item 1 of step 5)."""
+    return "Touch tinyTouch or enter password to continue."
 
 
 class Recorder(io.StringIO):
@@ -148,7 +154,7 @@ class VerifyTest(Fixture):
     def test_touch_is_verified(self):
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual(self.out, PROMPT + "\n")
+        self.assertEqual(self.out, prompt() + "\n")
         self.assertEqual(self.flushed, self.out)
         # probe refused, touched challenge signed, then the window-kind probes: 9A refused (slot
         # used), 9D signed (the touch window's second operation)
@@ -193,7 +199,8 @@ class VerifyTest(Fixture):
         self.assertEqual(self.run_main("--timeout", "0.5"), 1)
         self.assertGreaterEqual(self.elapsed, 0.5)
         self.assertLess(self.elapsed, 1.0)
-        self.assertEqual(self.out, PROMPT + "\n")
+        self.assertEqual(self.out, prompt() + "\n" + NO_TOUCH + "\n")
+        self.assertEqual(self.flushed, self.out)
         self.assertIn("reason=timeout", self.results()[-1])
 
     def test_absent_device_is_fast(self):
@@ -260,7 +267,7 @@ class VerifyTest(Fixture):
         self.card.on_ga[3] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
         self.assertEqual(self.card.results, [0x9000, 0x6982, 0x9000, 0x6982, 0x9000])
-        self.assertEqual(self.out, "An earlier touch was ignored; touch again.\n" + PROMPT + "\n")
+        self.assertEqual(self.out, "An earlier touch was ignored. " + prompt() + "\n")
         self.assertEqual(sum("event=stale_window" in line for line in self.results()), 1)
         self.assertEqual([e["PRIORITY"] for e in self.entries("stale_window")],
                          [str(tp.syslog.LOG_WARNING)])
@@ -548,7 +555,7 @@ class RequestTest(Fixture):
         env = dict(self.env, PAM_TTY=":0")
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
-        self.assertEqual(self.out, PROMPT + "\n")
+        self.assertEqual(self.out, prompt() + "\n")
 
     def test_sudo_with_terminal_offers_enter(self):
         _, slave, path = self.pty()
@@ -585,6 +592,98 @@ class RequestTest(Fixture):
         env = dict(self.env, PAM_SERVICE="sudo", PAM_TTY=path)
         self.assertEqual(self.run_main("--timeout", "0.4", env=env), 1)
         self.assertIn("reason=timeout", self.results()[-1])
+
+
+class WordingTest(Fixture):
+    """What the user sees: polkit's dialog shows one line at a time, a terminal shows them all."""
+
+    def setUp(self):
+        super().setUp()
+        self.enrol_keys(self.card.key)
+        self.polkit = dict(self.env, PAM_SERVICE="polkit-1")
+
+    def test_polkit_prompt_is_the_same_for_any_wait(self):
+        for timeout in ("10", "7", "2.5"):
+            with self.subTest(timeout=timeout):
+                self.card.window = None
+                self.card.on_ga = {self.card.ga_count + 2: "touch"}
+                self.assertEqual(self.run_main("--timeout", timeout, env=self.polkit), 0)
+                self.assertEqual(self.out, "Touch tinyTouch or enter password to continue.\n")
+
+    def test_default_wait_shows_the_same_prompt(self):
+        self.card.on_ga[2] = "touch"
+        self.assertEqual(self.run_main(env=self.polkit), 0)
+        self.assertEqual(self.out, prompt() + "\n")
+
+    def test_timeout_says_to_type_the_password(self):
+        self.assertEqual(self.run_main("--timeout", "0.3", env=self.polkit), 1)
+        self.assertEqual(self.out, prompt() + "\n" + NO_TOUCH + "\n")
+
+    def test_other_ends_after_the_prompt_say_touch_is_not_available(self):
+        def removed(card):
+            self.scard.removed_at = self.scard.transmits + 1
+
+        def broken(card):
+            self.scard.raise_at = self.scard.transmits + 1
+        cases = {"removed": (removed, 2), "bad signature": ("forged", 5), "internal": (broken, 70)}
+        for name, (event, code) in cases.items():
+            with self.subTest(name):
+                self.scard.removed_at = self.scard.raise_at = None
+                self.card.window, self.card.tamper = None, None
+                if event == "forged":
+                    self.card.tamper = lambda reply: reply[:-1] + bytes([reply[-1] ^ 1])
+                    self.card.on_ga = {self.card.ga_count + 2: "touch"}
+                else:
+                    self.card.on_ga = {self.card.ga_count + 2: event}
+                self.assertEqual(self.run_main("--timeout", "5", env=self.polkit), code)
+                self.assertEqual(self.out, prompt() + "\n" + NOT_AVAILABLE + "\n")
+
+    def test_nothing_before_the_prompt_nothing_after(self):
+        subprocess.run(["rm", "-rf", str(self.sys / "bus" / "usb" / "devices" / "1-4")])
+        self.assertEqual(self.run_main("--timeout", "5", env=self.polkit), 2)
+        self.assertEqual(self.out, "")
+
+    def test_parent_gone_says_nothing_more(self):
+        calls = []
+
+        def parent():
+            calls.append(1)
+            return self.parent if len(calls) < 5 else 1
+        with mock.patch.object(tp, "getppid", parent):
+            self.assertEqual(self.run_main("--timeout", "5", env=self.polkit), 1)
+        self.assertEqual(self.out, prompt() + "\n")
+
+    def test_stale_window_is_folded_into_the_prompt(self):
+        self.card.touch()
+        self.card.on_ga[3] = "touch"
+        self.assertEqual(self.run_main("--timeout", "10", env=self.polkit), 0)
+        self.assertEqual(self.out, "An earlier touch was ignored. Touch tinyTouch or enter "
+                                   "password to continue.\n")
+
+    def test_terminal_shows_no_closing_line(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        env = dict(self.env, PAM_SERVICE="sudo", PAM_TTY=os.ttyname(slave))
+        self.assertEqual(self.run_main("--timeout", "0.3", env=env), 1)
+        self.assertEqual(self.out, SUDO_PROMPT + "\n")
+        self.card.touch()
+        self.card.on_ga = {self.card.ga_count + 3: "touch"}
+        self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
+        self.assertEqual(self.out, "An earlier touch was ignored. " + SUDO_PROMPT + "\n")
+
+    def test_unknown_services_keep_their_name(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for service, label in (("kde-fingerprint", "kde-fingerprint"), ("x y", "this request")):
+            with self.subTest(service=service):
+                self.card.window = None
+                self.card.on_ga = {self.card.ga_count + 2: "touch"}
+                env = dict(self.env, PAM_SERVICE=service, PAM_TTY=os.ttyname(slave))
+                self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
+                self.assertEqual(self.out, f"Touch tinyTouch to approve {label}, or press Enter "
+                                           "for password.\n")
 
 
 class KeyStoreTest(Fixture):
@@ -929,9 +1028,10 @@ class ProcessTest(Fixture):
         line = process.stdout.readline()
         still_running = process.poll() is None
         process.wait(timeout=15)
-        self.assertEqual(line.decode(), PROMPT + "\n")
+        self.assertEqual(line.decode(), prompt() + "\n")
         self.assertTrue(still_running)
         self.assertEqual(process.returncode, 1)
+        self.assertEqual(process.stdout.read().decode(), NO_TOUCH + "\n")
         self.assertEqual(process.stderr.read(), b"")
         process.stdout.close()
         process.stderr.close()

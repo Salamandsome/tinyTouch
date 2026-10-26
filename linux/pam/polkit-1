@@ -1,0 +1,2 @@
+auth       requisite    pam_faillock.so preauth
+auth       sufficient   pam_exec.so quiet quiet_log stdout /usr/local/lib/tinytouch/tinytouch-verify --timeout 10
