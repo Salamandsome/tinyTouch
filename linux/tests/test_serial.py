@@ -1,7 +1,7 @@
 """Session behaviour of the serial link: events, timeouts, hang-ups, re-enumeration, DTR."""
 
-import fcntl
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -12,26 +12,30 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tinytouch_serial as ts  # noqa: E402
-from fake_device import FakeDevice, new_state  # noqa: E402
+from fake_device import FakeDevice, ModemLines, new_state  # noqa: E402
 
 
-class ModemLines:
-    """Records modem-line ioctls, which a pseudo-terminal rejects as the real ones would not."""
+class LineTest(unittest.TestCase):
+    def test_terminal_lines(self):
+        self.assertTrue(ts.is_terminal("PING", "PONG 6"))
+        self.assertTrue(ts.is_terminal("OTA WRITE t 0 x", "OK OTA WRITE next=3072"))
+        self.assertTrue(ts.is_terminal("FINGER LIST", "ERR LOCKED run=AUTH"))
+        self.assertFalse(ts.is_terminal("STATUS", "LOG ms=1 event=x value=0"))
 
-    def __init__(self):
-        self.calls = []
-        self.requests = []  # every ioctl, as (fd, request)
-        self.real = fcntl.ioctl
-
-    def __call__(self, fd, request, *args):
-        self.requests.append((fd, request))
-        if request in (termios.TIOCMBIS, termios.TIOCMBIC):
-            self.calls.append((request, int.from_bytes(args[0], sys.byteorder)))
-            raise OSError(25, "Inappropriate ioctl for device")
-        return self.real(fd, request, *args)
-
-    def dropped_dtr(self):
-        return (termios.TIOCMBIC, termios.TIOCM_DTR) in self.calls
+    def test_find_ports_matches_strings_too(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            for name, vendor, product in (("ttyACM0", "303a", "tinyTouch"),
+                                          ("ttyACM1", "303a", "Other ESP32")):
+                usb = root / "devices" / name
+                (usb / "iface").mkdir(parents=True)
+                for attr, value in (("idVendor", vendor), ("idProduct", "4001"),
+                                    ("manufacturer", product), ("product", product)):
+                    (usb / attr).write_text(value + "\n")
+                tty = root / "class" / "tty" / name
+                tty.mkdir(parents=True)
+                (tty / "device").symlink_to(usb / "iface")
+            self.assertEqual(ts.find_ports(root), ["/dev/ttyACM0"])
 
 
 class PickPortTest(unittest.TestCase):
@@ -105,7 +109,7 @@ class ReturnTest(unittest.TestCase):
         device = FakeDevice(state)
         port = ts.Port(device.path)
         returned = []
-        threading.Thread(target=lambda: returned.append(device.reenumerate(gap=0.5))).start()
+        threading.Thread(target=lambda: returned.append(device.reenumerate(gap=0.2))).start()
         fresh = ts.wait_for_return(port, 5, find=lambda: list(state.paths))
         with fresh:
             self.assertEqual(fresh.status()["piv"], "unconfigured")
@@ -120,7 +124,7 @@ class ReturnTest(unittest.TestCase):
         device.vanish()
         started = time.monotonic()
         with self.assertRaisesRegex(ts.DeviceGone, "did not come back"):
-            ts.wait_for_return(port, 0.5, find=lambda: [])
+            ts.wait_for_return(port, 0.2, find=lambda: [])
         self.assertLess(time.monotonic() - started, 3)
 
     def test_two_devices_are_never_opened(self):
@@ -131,19 +135,24 @@ class ReturnTest(unittest.TestCase):
         others = [FakeDevice(), FakeDevice()]
         with mock.patch.object(ts, "Port", wraps=ts.Port) as opened, \
                 self.assertRaisesRegex(ts.DeviceGone, "did not come back"):
-            ts.wait_for_return(port, 0.5, find=lambda: [d.path for d in others])
+            ts.wait_for_return(port, 0.2, find=lambda: [d.path for d in others])
         self.assertEqual(opened.call_count, 0)
         self.assertEqual([d.state.commands for d in others], [[], []])
 
 
-class ExclusiveTest(unittest.TestCase):
-    def test_open_is_exclusive(self):
-        # TIOCEXCL keeps a second program (another tool, ModemManager) off the session.
+class OpenTest(unittest.TestCase):
+    def test_open_is_exclusive_and_close_drops_dtr(self):
+        # TIOCEXCL keeps a second program (another tool, ModemManager) off the session; HUPCL
+        # covers a host killed outright: the kernel then drops DTR on the last close.
         device = FakeDevice()
         modem = ModemLines()
         with mock.patch.object(ts.fcntl, "ioctl", modem):
-            ts.Port(device.path).close()
-        self.assertIn(termios.TIOCEXCL, [request for _, request in modem.requests])
+            port = ts.Port(device.path)
+            self.assertIn(termios.TIOCEXCL, [request for _, request in modem.requests])
+            self.assertTrue(termios.tcgetattr(port.fd)[2] & termios.HUPCL)
+            self.assertFalse(modem.dropped_dtr())
+            port.close()
+        self.assertTrue(modem.dropped_dtr())
 
 
 class StatusTimeoutTest(unittest.TestCase):
@@ -154,23 +163,6 @@ class StatusTimeoutTest(unittest.TestCase):
                 mock.patch.object(port, "command", wraps=port.command) as command:
             port.status()
         self.assertGreaterEqual(command.call_args.args[1], 15)
-
-
-class DtrTest(unittest.TestCase):
-    def test_close_drops_dtr(self):
-        device = FakeDevice()
-        modem = ModemLines()
-        with mock.patch.object(ts.fcntl, "ioctl", modem):
-            port = ts.Port(device.path)
-            self.assertFalse(modem.dropped_dtr())
-            port.close()
-        self.assertTrue(modem.dropped_dtr())
-
-    def test_hangup_on_close_is_set(self):
-        # Covers a host killed outright: the kernel then drops DTR on the last close.
-        device = FakeDevice()
-        with ts.Port(device.path) as port:
-            self.assertTrue(termios.tcgetattr(port.fd)[2] & termios.HUPCL)
 
 
 if __name__ == "__main__":

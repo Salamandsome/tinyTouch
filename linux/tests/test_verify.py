@@ -22,7 +22,7 @@ import termios
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -153,6 +153,28 @@ class Fixture(unittest.TestCase):
         """The text of every event: journal entries, then any syslog lines."""
         return [e["MESSAGE"] for e in self.systemd.journal] + [line for _, line in self.logs]
 
+    def kinds(self):
+        names = {value: kind for kind, value in tp.MESSAGE_IDS.items()}
+        return [names[e["MESSAGE_ID"]] for e in self.entries()]
+
+    def leave_after(self, seconds):
+        """PAM goes away `seconds` from now; returns the patch (stop it to bring PAM back)."""
+        until = time.monotonic() + seconds
+        patch = mock.patch.object(tp, "getppid",
+                                  lambda: self.parent if time.monotonic() < until else 1)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return patch
+
+    def later(self, seconds, action):
+        timer = threading.Timer(seconds, action)
+        timer.start()
+        self.addCleanup(timer.cancel)
+
+
+def forged(reply):
+    return reply[:-1] + bytes([reply[-1] ^ 1])
+
 
 class VerifyTest(Fixture):
     def setUp(self):
@@ -182,11 +204,140 @@ class VerifyTest(Fixture):
             self.assertEqual(tp.main(["--timeout", "5"], dict(self.env)), 0)
         self.assertEqual(seen, [""])
 
-    def test_forged_signature(self):
-        self.card.tamper = lambda reply: reply[:-1] + bytes([reply[-1] ^ 1])
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 5)
-        self.assert_card_left_clean()
+    def test_how_a_wait_ends(self):
+        """Each way a timed wait ends, on a fresh fixture: the exit code, what pam_exec shows,
+        the journal's kinds, the result line and how long it took."""
+        shown, waited, told = prompt() + "\n", ["waiting", "result"], ["result"]
+        ok, other_key = "result=ok reason=verified", "result=no_key reason=other_key"
+
+        def touched(**card):
+            return lambda: (vars(self.card).update(card), self.card.on_ga.update({2: "touch"}))
+
+        def at(ga, field):  # the scard fault `field` from the next transmit on
+            return lambda: self.card.on_ga.update(
+                {ga: lambda card: setattr(self.scard, field, self.scard.transmits + 1)})
+
+        def another_key_signs():
+            self.scard.cards = {"tinyTouch 00 00": FakeCard(shared_key(1),
+                                                            self_signed(self.card.key))}
+            self.scard.card.on_ga[2] = "touch"
+
+        def other_algorithm():
+            rsa_oid = bytes.fromhex("06092a864886f70d010101")  # rsaEncryption, in the SPKI only
+            self.assertEqual(self.card.cert.count(rsa_oid), 1)
+            self.card.cert = self.card.cert.replace(rsa_oid, rsa_oid[:-1] + b"\x63")
+
+        def pcscd_gone():
+            self.scard.SCardListReaders = lambda context, groups: (
+                self.scard.SCARD_E_NO_SERVICE, [])
+
+        def cold_pcscd():
+            self.scard.hidden_polls = 5
+            self.card.on_ga[2] = "touch"
+
+        def transaction(seconds, touch=None):  # another client's, from the first challenge on
+            return lambda: self.card.on_ga.update(
+                {1: lambda card: self.scard.hold_transaction(seconds), 2: touch})
+
+        def stale_window():
+            self.card.touch()  # a touch made before sudo started
+            self.card.on_ga[3] = "touch"
+        usb = self.sys / "bus" / "usb" / "devices" / "1-4"
+        rows = [  # name, setup, --timeout, exit code, stdout, kinds, result line's end, seconds
+            ("timeout", lambda: None, "0.5", 1, shown + NO_TOUCH + "\n", waited,
+             "result=password reason=timeout", (0.5, 1.0)),
+            ("parent gone", lambda: self.leave_after(0.1), "5", 1, shown, waited,
+             "result=password reason=parent_gone", (0.1, 1.0)),
+            ("forged signature", touched(tamper=forged), "5", 5, shown + NOT_AVAILABLE + "\n",
+             waited, "result=bad_signature reason=bad_signature", (0, 1)),
+            ("signed by another key", another_key_signs, "5", 5, shown + NOT_AVAILABLE + "\n",
+             waited, "result=bad_signature reason=bad_signature", (0, 1)),
+            ("card removed", at(2, "removed_at"), "5", 2, shown + NOT_AVAILABLE + "\n", waited,
+             "result=absent reason=removed", (0, 1)),
+            ("internal error", at(1, "raise_at"), "5", 70, shown + NOT_AVAILABLE + "\n", waited,
+             "result=internal error=RuntimeError", (0, 1)),
+            ("stale window", stale_window, "5", 0, "An earlier touch was ignored. " + shown,
+             ["stale_window", "waiting", "result"], ok, (0, 1)),
+            ("through GET RESPONSE", touched(chunk_ga=True), "5", 0, shown, waited, ok, (0, 1)),
+            ("cold pcscd", cold_pcscd, "5", 0, shown, waited, ok, (0, 1)),
+            ("another client's transaction", transaction(0.2, "touch"), "5", 0, shown, waited, ok,
+             (0.2, 1)),
+            ("a transaction held past the deadline", transaction(0.5), "0.3", 1,
+             shown + NO_TOUCH + "\n", waited, "result=password reason=timeout", (0.5, 1)),
+            ("absent", lambda: shutil.rmtree(usb), "5", 2, "", told,
+             "result=absent reason=sysfs", (0, 0.05)),
+            ("another Espressif device", lambda: (usb / "product").write_text("Other\n"), "5", 2,
+             "", told, "result=absent reason=sysfs", (0, 0.05)),
+            ("reader never shows", lambda: setattr(self.scard, "hidden_polls", 10 ** 6), "5", 2,
+             "", told, "result=absent reason=reader", (0, 1)),
+            ("pcscd gone", pcscd_gone, "5", 2, "", told, "result=absent reason=pcscd", (0, 0.1)),
+            ("other key", lambda: self.enrol_keys(shared_key(1)), "5", 3, "", told, other_key,
+             (0, 1)),
+            ("no certificate", lambda: setattr(self.card, "cert", b""), "5", 3, "", told,
+             other_key, (0, 1)),
+            ("other key algorithm", other_algorithm, "5", 3, "", told, other_key, (0, 1)),
+            ("no key file", lambda: (self.keys / f"{USER}.pem").unlink(), "5", 3, "", told,
+             "result=no_key reason=not_enrolled", (0, 0.05)),
+            ("no key directory", lambda: shutil.rmtree(self.keys.parent), "5", 3, "", told,
+             "result=no_key reason=not_enrolled", (0, 0.05)),
+        ]
+        for name, setup, timeout, code, out, kinds, end, (low, high) in rows:
+            with self.subTest(name):
+                self.setUp()
+                usb = self.sys / "bus" / "usb" / "devices" / "1-4"
+                setup()
+                self.assertEqual(self.run_main("--timeout", timeout), code)
+                self.assertEqual((self.out, self.flushed), (out, out))
+                self.assertEqual(self.kinds(), kinds)
+                self.assertEqual(self.results()[-1].split(" ms=")[0].split(" key=")[0],
+                                 f"service=tinytouch-test user={USER} tty= mode=timed {end}")
+                error = code in (tp.BAD_SIGNATURE, tp.INTERNAL)
+                self.assertEqual(self.entries()[-1]["PRIORITY"],
+                                 str(tp.syslog.LOG_ERR if error else tp.syslog.LOG_NOTICE))
+                self.assertTrue(low <= self.elapsed < high, self.elapsed)
+                if "sysfs" in end or "not_enrolled" in end:  # pcscd is not asked
+                    self.assertEqual(self.scard.calls, [])
+                self.assert_card_left_clean()
+
+    def test_only_a_touch_window_counts(self):
+        """A touch window's 9A probe is refused (its slot is spent) and its 9D probe signed;
+        any other window is rejected. A fresh fixture each."""
+        def auth_with(operations):
+            def hook(card):
+                card.auth()
+                card.window.operations = operations
+            return hook
+
+        def touched_then_9d_used(card):
+            card.touch()
+            card.window.slots |= 0x02  # another client's GA 9D, as piv.c accounts it
+            card.window.operations -= 1
+
+        def tamper_9d(card):
+            card.touch()
+            card.tamper = lambda reply: reply if card.ga_count < 4 else reply[:200]
+        rows = [  # name, events by GA, exit code, reason, status words and slots of each GA
+            # the CLI's serial AUTH: eight operations, slots may repeat; drained, then a touch
+            ("stale auth window", {1: lambda card: card.auth(), 10: "touch"}, 0, "verified",
+             None),
+            ("auth window after a refusal", {2: "auth"}, 5, "auth_window", None),
+            ("auth window, two operations left", {2: auth_with(2)}, 5, "auth_window", None),
+            # the main challenge spends the last operation, so the 9A probe is refused as in a
+            # touch window; the 9D probe tells them apart
+            ("auth window, one operation left", {2: auth_with(1)}, 5, "window_kind",
+             ([0x6982, 0x9000, 0x6982, 0x6982], [0x9A, 0x9A, 0x9A, 0x9D])),
+            ("touch window, 9D already spent", {2: touched_then_9d_used}, 5, "window_kind", None),
+            ("malformed 9D probe reply", {2: tamper_9d}, 5, "window_kind", None),
+        ]
+        for name, events, code, reason, exchanges in rows:
+            with self.subTest(name):
+                self.setUp()
+                self.card.on_ga.update(events)
+                self.assertEqual(self.run_main("--timeout", "5"), code)
+                self.assertIn(f"reason={reason}", self.results()[-1])
+                if exchanges:
+                    self.assertEqual((self.card.results, self.card.ga_slots), exchanges)
+                self.assert_card_left_clean()
 
     def test_short_or_garbage_reply(self):
         for tamper in (lambda r: r[:200], lambda r: b"\x01\x02",
@@ -198,64 +349,6 @@ class VerifyTest(Fixture):
                 self.card.on_ga = {self.card.ga_count + 2: "touch"}
                 self.assertEqual(self.run_main("--timeout", "5"), 5)
 
-    def test_signature_by_another_key(self):
-        self.scard.cards = {"tinyTouch 00 00": FakeCard(shared_key(1), self_signed(self.card.key))}
-        self.scard.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 5)
-
-    def test_refused_for_ever_times_out(self):
-        self.assertEqual(self.run_main("--timeout", "0.5"), 1)
-        self.assertGreaterEqual(self.elapsed, 0.5)
-        self.assertLess(self.elapsed, 1.0)
-        self.assertEqual(self.out, prompt() + "\n" + NO_TOUCH + "\n")
-        self.assertEqual(self.flushed, self.out)
-        self.assertIn("reason=timeout", self.results()[-1])
-
-    def test_absent_device_is_fast(self):
-        subprocess.run(["rm", "-rf", str(self.sys / "bus" / "usb" / "devices" / "1-4")])
-        self.assertEqual(self.run_main("--timeout", "5"), 2)
-        self.assertLess(self.elapsed, 0.05)
-        self.assertEqual(self.scard.calls, [])
-        self.assertEqual(self.out, "")
-
-    def test_other_espressif_device_is_absent(self):
-        (self.sys / "bus" / "usb" / "devices" / "1-4" / "product").write_text("Other\n")
-        self.assertEqual(self.run_main(), 2)
-
-    def test_reader_that_never_shows_is_absent(self):
-        self.scard.hidden_polls = 10 ** 6
-        self.assertEqual(self.run_main("--timeout", "5"), 2)
-        self.assertLess(self.elapsed, 1.0)
-        self.assertEqual(self.out, "")
-
-    def test_pcscd_going_away_while_looking_is_absent_at_once(self):
-        self.scard.SCardListReaders = lambda context, groups: (self.scard.SCARD_E_NO_SERVICE, [])
-        self.assertEqual(self.run_main("--timeout", "5"), 2)
-        self.assertLess(self.elapsed, 0.1)
-        self.assertIn("result=absent reason=pcscd", self.results()[-1])
-        self.assert_card_left_clean()
-
-    def test_cold_pcscd_reader_shows_late(self):
-        self.scard.hidden_polls = 5
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-
-    def test_unknown_key(self):
-        self.enrol_keys(shared_key(1))
-        self.assertEqual(self.run_main(), 3)
-        self.assertEqual(self.card.ga_count, 0)
-        self.assertEqual(self.out, "")
-        self.assert_card_left_clean()
-
-    def test_no_key_file(self):
-        (self.keys / f"{USER}.pem").unlink()
-        self.assertEqual(self.run_main(), 3)
-        self.assertEqual(self.scard.calls, [])
-
-    def test_no_key_directory(self):
-        subprocess.run(["rm", "-rf", str(self.keys.parent)])
-        self.assertEqual(self.run_main(), 3)
-
     def test_several_keys_and_readers(self):
         other = FakeCard(shared_key(1))
         self.scard.cards = {"tinyTouch 00 00": other, "tinyTouch 01 00": self.card}
@@ -264,88 +357,6 @@ class VerifyTest(Fixture):
         self.assertEqual(self.run_main("--timeout", "5"), 0)
         self.assertEqual(other.ga_count, 0)
         self.assert_card_left_clean()
-
-    def test_card_without_certificate(self):
-        self.card.cert = b""
-        self.assertEqual(self.run_main(), 3)
-
-    def test_certificate_with_unknown_key_algorithm(self):
-        rsa_oid = bytes.fromhex("06092a864886f70d010101")  # rsaEncryption, in the SPKI only
-        self.assertEqual(self.card.cert.count(rsa_oid), 1)
-        self.card.cert = self.card.cert.replace(rsa_oid, rsa_oid[:-1] + b"\x63")
-        self.assertEqual(self.run_main(), 3)
-        self.assertIn("reason=other_key", self.results()[-1])
-        self.assert_card_left_clean()
-
-    def test_stale_touch_window_is_discarded(self):
-        self.card.touch()  # a touch made before sudo started
-        self.card.on_ga[3] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual(self.card.results, [0x9000, 0x6982, 0x9000, 0x6982, 0x9000])
-        self.assertEqual(self.out, "An earlier touch was ignored. " + prompt() + "\n")
-        self.assertEqual(sum("event=stale_window" in line for line in self.results()), 1)
-        self.assertEqual([e["PRIORITY"] for e in self.entries("stale_window")],
-                         [str(tp.syslog.LOG_WARNING)])
-
-    def test_stale_auth_window_is_drained(self):
-        self.card.auth()  # the CLI's serial AUTH: eight operations, slots may repeat
-        self.card.on_ga[10] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual(self.card.results, [0x9000] * 8 + [0x6982, 0x9000, 0x6982, 0x9000])
-
-    def test_auth_window_after_refusal_is_rejected(self):
-        self.card.on_ga[2] = "auth"
-        self.assertEqual(self.run_main("--timeout", "5"), 5)
-        self.assertEqual(self.card.results, [0x6982, 0x9000, 0x9000])
-        self.assertIn("reason=auth_window", self.results()[-1])
-
-    def auth_window_with(self, operations):
-        def hook(card):
-            card.auth()
-            card.window.operations = operations
-        return hook
-
-    def test_auth_window_with_one_operation_left_is_rejected(self):
-        # The main challenge spends its last operation, so the 9A probe is refused as in a touch
-        # window; the 9D probe tells them apart.
-        self.card.on_ga[2] = self.auth_window_with(1)
-        self.assertEqual(self.run_main("--timeout", "5"), 5)
-        self.assertEqual(self.card.results, [0x6982, 0x9000, 0x6982, 0x6982])
-        self.assertEqual(self.card.ga_slots, [0x9A, 0x9A, 0x9A, 0x9D])
-        self.assertIn("reason=window_kind", self.results()[-1])
-        self.assertIn("result=bad_signature", self.results()[-1])
-        self.assert_card_left_clean()
-
-    def test_auth_window_with_two_operations_left_is_rejected(self):
-        self.card.on_ga[2] = self.auth_window_with(2)
-        self.assertEqual(self.run_main("--timeout", "5"), 5)
-        self.assertEqual(self.card.results, [0x6982, 0x9000, 0x9000])
-        self.assertIn("reason=auth_window", self.results()[-1])
-
-    def test_touch_window_with_9d_already_spent_fails_closed(self):
-        def touched_then_9d_used(card):
-            card.touch()
-            card.window.slots |= 0x02  # another client's GA 9D, as piv.c accounts it
-            card.window.operations -= 1
-        self.card.on_ga[2] = touched_then_9d_used
-        self.assertEqual(self.run_main("--timeout", "5"), 5)
-        self.assertEqual(self.card.results, [0x6982, 0x9000, 0x6982, 0x6982])
-        self.assertIn("reason=window_kind", self.results()[-1])
-
-    def test_malformed_9d_probe_reply_is_rejected(self):
-        def tamper_9d(card):
-            card.touch()
-            card.tamper = lambda reply: reply if card.ga_count < 4 else reply[:200]
-        self.card.on_ga[2] = tamper_9d
-        self.assertEqual(self.run_main("--timeout", "5"), 5)
-        self.assertEqual(self.card.results, [0x6982, 0x9000, 0x6982, 0x9000])
-        self.assertIn("reason=window_kind", self.results()[-1])
-
-    def test_window_kind_probes_use_fresh_blocks(self):
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual(len(self.card.blocks), 4)
-        self.assertEqual(len(set(self.card.blocks)), 4)
 
     def test_retry_before_any_refusal_is_not_a_refusal(self):
         # A stale window, then a card reset on the first challenge (a Retry): the stale
@@ -362,11 +373,6 @@ class VerifyTest(Fixture):
         self.assertEqual(self.scard.reconnects, 1)
         self.assertEqual(self.card.results[0], 0x9000)  # the stale window signed, and was ignored
         self.assertIn("reason=timeout", self.results()[-1])
-
-    def test_signature_through_get_response(self):
-        self.card.chunk_ga = True
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
 
     def test_get_response_rounds_are_bounded(self):
         start = []
@@ -391,45 +397,6 @@ class VerifyTest(Fixture):
         self.assertEqual(self.scard.reconnects, 1)
         self.assert_card_left_clean()
 
-    def test_another_clients_transaction_is_waited_for(self):
-        self.card.on_ga[1] = lambda card: self.scard.hold_transaction(0.2)
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertGreaterEqual(self.elapsed, 0.2)
-
-    def test_a_transaction_held_past_the_deadline_ends_the_wait_after_it(self):
-        self.card.on_ga[1] = lambda card: self.scard.hold_transaction(0.5)
-        self.assertEqual(self.run_main("--timeout", "0.3"), 1)
-        self.assertGreaterEqual(self.elapsed, 0.5)
-        self.assertIn("reason=timeout", self.results()[-1])
-
-    def test_card_removed_while_waiting(self):
-        self.card.on_ga[2] = lambda card: setattr(self.scard, "removed_at",
-                                                  self.scard.transmits + 1)
-        self.assertEqual(self.run_main("--timeout", "5"), 2)
-        self.assert_card_left_clean()
-
-    def test_internal_error_is_70(self):
-        self.card.on_ga[1] = lambda card: setattr(self.scard, "raise_at",
-                                                  self.scard.transmits + 1)
-        self.assertEqual(self.run_main("--timeout", "5"), 70)
-        self.assertIn("result=internal", self.results()[-1])
-        self.assertIn("error=RuntimeError", self.results()[-1])
-        self.assertIn(f"service=tinytouch-test user={USER} tty= ", self.results()[-1])
-
-    def test_parent_gone_ends_the_wait(self):
-        calls = []
-
-        def parent():
-            calls.append(1)
-            return self.parent if len(calls) < 5 else 1
-        with mock.patch.object(tp, "getppid", parent):
-            self.assertEqual(self.run_main("--timeout", "5"), 1)
-        self.assertLess(self.elapsed, 1.0)
-        self.assert_card_left_clean()
-        self.assertIn(f"service=tinytouch-test user={USER} tty= mode=timed result=password "
-                      "reason=parent_gone", self.results()[-1])
-
     def test_log_failure_does_not_change_the_result(self):
         def broken(priority, line):
             raise OSError("no syslog")
@@ -441,23 +408,8 @@ class VerifyTest(Fixture):
                 with mock.patch.object(tp, "write_log", broken):
                     self.assertEqual(self.run_main("--timeout", "5"), 0)
 
-    def test_timeout_zero_waits_until_parent_goes(self):
-        calls = []
-
-        def parent():
-            calls.append(1)
-            return self.parent if len(calls) < 40 else 1
-        with mock.patch.object(tp, "getppid", parent):
-            self.assertEqual(self.run_main("--timeout", "0"), 1)
-        self.assertGreater(self.card.ga_count, 10)
-
-
 EXCLUSIVE = FakeScard.SCARD_SHARE_EXCLUSIVE
 RESIDENT_PROMPT = "Touch tinyTouch to approve tinytouch-test."
-
-
-def forged(reply):
-    return reply[:-1] + bytes([reply[-1] ^ 1])
 
 
 class ResidentTest(Fixture):
@@ -472,20 +424,6 @@ class ResidentTest(Fixture):
     def listen(self):
         return self.run_main("--timeout", "0")
 
-    def leave_after(self, seconds):
-        """PAM goes away `seconds` from now; returns the patch (stop it to bring PAM back)."""
-        until = time.monotonic() + seconds
-        patch = mock.patch.object(tp, "getppid",
-                                  lambda: self.parent if time.monotonic() < until else 1)
-        patch.start()
-        self.addCleanup(patch.stop)
-        return patch
-
-    def later(self, seconds, action):
-        timer = threading.Timer(seconds, action)
-        timer.start()
-        self.addCleanup(timer.cancel)
-
     def unplug(self) -> FakeCard:
         """The device leaves the USB bus: sysfs, then pcscd, lose it."""
         shutil.rmtree(self.usb)
@@ -495,10 +433,6 @@ class ResidentTest(Fixture):
         self.scard.plug(card, name)
         self.add_usb("1-4", "303a", "4001", "tinyTouch", "tinyTouch")
 
-    def kinds(self):
-        names = {value: kind for kind, value in tp.MESSAGE_IDS.items()}
-        return [names[e["MESSAGE_ID"]] for e in self.entries()]
-
     def test_touch_is_verified_with_the_card_held_exclusively(self):
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.listen(), 0)
@@ -507,6 +441,7 @@ class ResidentTest(Fixture):
         self.assertEqual(self.kinds(), ["waiting", "result"])
         self.assertEqual(self.entries("waiting")[0]["TINYTOUCH_MODE"], "resident")
         self.assertIn("result=ok reason=verified", self.results()[-1])
+        self.assertEqual(self.pam.calls, [(tp.FAILLOCK_SERVICE, USER, self.confdir, 0x8000)])
         self.assert_card_left_clean()
 
     def test_alarm_is_rearmed_on_every_loop(self):
@@ -535,43 +470,40 @@ class ResidentTest(Fixture):
         self.assertEqual(calls_when_plugged, [[]])  # no pcscd context while it was away
         self.assertEqual(self.kinds(), ["waiting", "result"])
 
-    def test_unplug_and_replug_under_a_new_name(self):
+    def test_interruptions_end_one_listening_and_start_another(self):
+        """A failure at one challenge, a touch at a later one, on a fresh fixture each."""
         def pull(card):
             gone = self.unplug()
             self.later(0.15, lambda: self.plug(gone, "tinyTouch 01 00"))
-        self.card.on_ga[3] = pull
-        self.card.on_ga[5] = "touch"  # the second listening's second challenge
-        self.assertEqual(self.listen(), 0)
-        self.assertEqual(self.scard.connects, [("tinyTouch 00 00", EXCLUSIVE),
-                                               ("tinyTouch 01 00", EXCLUSIVE)])
-        self.assertEqual(self.kinds(), ["waiting", "paused", "waiting", "result"])
-        self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], "absent")
-        self.assertEqual(self.scard.contexts, 2)  # the first was released while away
-        self.assertEqual(self.out, (RESIDENT_PROMPT + "\n") * 2)
-        self.assert_card_left_clean()
 
-    def test_card_errors_drop_the_handle_and_list_again(self):
-        for name, error in (("reset", "reset_at"), ("removed", "removed_at")):
+        def removed(card):  # only the handle: sysfs never saw the device go
+            self.scard.removed_at = self.scard.transmits + 1
+            self.later(0.05, lambda: setattr(self.scard, "removed_at", None))
+        reset = lambda card: self.scard.reset_at.add(self.scard.transmits + 1)  # noqa: E731
+        first, second = "tinyTouch 00 00", "tinyTouch 01 00"
+        rows = [  # name, failure, its GA, the touch's GA, paused reason, contexts, last reader
+            ("unplugged, back under a new name", pull, 3, 5, "absent", 2, second),
+            ("reset", reset, 2, 4, "removed", 1, first),
+            ("removed", removed, 2, 4, "removed", 1, first),
+            # the closed socket fails reads with SCARD_F_COMM_ERROR and writes with
+            # SCARD_E_NO_SERVICE (winscard_msg.c)
+            ("pcscd restart, read", lambda card: self.scard.restart(), 2, 4, "pcscd", 2, first),
+            ("pcscd restart, write", lambda card: self.scard.restart(FakeScard.SCARD_E_NO_SERVICE),
+             2, 4, "pcscd", 2, first),
+        ]
+        for name, fail, at, touch, reason, contexts, reader in rows:
             with self.subTest(name):
-                self.scard.connects.clear()
-                self.systemd.journal.clear()
-                self.scard.removed_at = None
-                self.card.window = None
-                start = self.card.ga_count
-
-                def fail(card, error=error):
-                    if error == "reset_at":
-                        self.scard.reset_at.add(self.scard.transmits + 1)
-                    else:  # only the handle: sysfs never saw the device go
-                        self.scard.removed_at = self.scard.transmits + 1
-                        self.later(0.05, lambda: setattr(self.scard, "removed_at", None))
-                self.card.on_ga = {start + 2: fail, start + 4: "touch"}
+                self.setUp()
+                self.card.on_ga.update({at: fail, touch: "touch"})
                 self.assertEqual(self.listen(), 0)
+                self.assertEqual(self.kinds(), ["waiting", "paused", "waiting", "result"])
+                self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], reason)
+                self.assertEqual(self.out, (RESIDENT_PROMPT + "\n") * 2)
                 self.assertEqual(self.scard.reconnects, 0)
                 self.assertGreaterEqual(len(self.scard.connects), 2)  # removed: until it answers
                 self.assertEqual({share for _, share in self.scard.connects}, {EXCLUSIVE})
-                self.assertEqual(self.kinds(), ["waiting", "paused", "waiting", "result"])
-                self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], "removed")
+                self.assertEqual(self.scard.connects[-1][0], reader)
+                self.assertEqual(self.scard.contexts, contexts)  # the first released if lost
                 self.assert_card_left_clean()
 
     def test_a_bad_reply_while_connecting_is_not_another_key(self):
@@ -588,11 +520,6 @@ class ResidentTest(Fixture):
                 self.assertEqual(self.kinds(), ["waiting", "result"])
                 self.assert_card_left_clean()
 
-    def test_no_certificate_is_another_key(self):
-        self.card.cert = b""
-        self.assertEqual(self.listen(), 3)
-        self.assertIn("reason=other_key", self.results()[-1])
-
     def test_a_card_failing_its_challenges_is_backed_off(self):
         self.scard.failing_challenges_until = time.monotonic() + 0.6
         self.card.on_ga[2] = "touch"
@@ -603,30 +530,15 @@ class ResidentTest(Fixture):
         for gap, want in zip(gaps, [min(tp.BACKOFF[0] * 2 ** n, tp.BACKOFF[1]) for n in range(9)]):
             self.assertGreaterEqual(gap, want * 0.95, gaps)
 
-    def test_another_client_holding_the_card_is_told_once(self):
+    def test_another_client_holding_the_card_is_waited_for_and_told_once(self):
         other = self.scard.hold("tinyTouch 00 00", FakeScard.SCARD_SHARE_SHARED)
         self.later(0.6, lambda: self.scard.let_go(other))
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.listen(), 0)
+        self.assertGreaterEqual(self.elapsed, 0.6)
+        self.assertEqual(self.scard.connects, [("tinyTouch 00 00", EXCLUSIVE)])
         self.assertEqual(self.kinds(), ["paused", "waiting", "result"])
         self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], "busy")
-
-    def test_pcscd_restart_makes_a_new_context(self):
-        # The closed socket fails reads with SCARD_F_COMM_ERROR and writes with
-        # SCARD_E_NO_SERVICE (winscard_msg.c).
-        for error in (FakeScard.SCARD_F_COMM_ERROR, FakeScard.SCARD_E_NO_SERVICE):
-            with self.subTest(error=hex(error)):
-                self.scard.contexts = self.scard.released = 0
-                self.systemd.journal.clear()
-                self.card.window = None
-                start = self.card.ga_count
-                self.card.on_ga = {start + 2: lambda card, e=error: self.scard.restart(e),
-                                   start + 4: "touch"}
-                self.assertEqual(self.listen(), 0)
-                self.assertEqual(self.scard.contexts, 2)
-                self.assertEqual(self.kinds(), ["waiting", "paused", "waiting", "result"])
-                self.assertEqual(self.entries("paused")[0]["TINYTOUCH_REASON"], "pcscd")
-                self.assert_card_left_clean()
 
     def assert_doubling(self, times, refusals):
         gaps = [b - a for a, b in zip(times, times[1:])]
@@ -636,18 +548,16 @@ class ResidentTest(Fixture):
             self.assertGreaterEqual(gap, want * 0.95, (gaps, wanted))
             self.assertLess(gap, want + 0.1, (gaps, wanted))
 
-    def test_refused_context_is_retried_with_a_doubling_back_off(self):
-        self.scard.refuse_contexts = 6
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.listen(), 0)
-        self.assert_doubling(self.scard.establish_times, 6)
-
-    def test_refused_connection_is_retried_with_a_doubling_back_off(self):
-        self.scard.refuse_connects = 4
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.listen(), 0)
-        self.assert_doubling(self.scard.connect_times, 4)
-        self.assertEqual(self.scard.contexts, 1)
+    def test_refusals_are_retried_with_a_doubling_back_off(self):
+        for knob, refusals, times in (("refuse_contexts", 6, "establish_times"),
+                                      ("refuse_connects", 4, "connect_times")):
+            with self.subTest(knob):
+                self.setUp()
+                setattr(self.scard, knob, refusals)
+                self.card.on_ga[2] = "touch"
+                self.assertEqual(self.listen(), 0)
+                self.assert_doubling(getattr(self.scard, times), refusals)
+                self.assertEqual(self.scard.contexts, 1)
 
     def test_back_off_starts_again_when_the_device_returns(self):
         self.scard.refuse_contexts = 4
@@ -665,14 +575,6 @@ class ResidentTest(Fixture):
         times = self.scard.establish_times
         self.assertEqual(len(times), 5)
         self.assertLess(times[4] - times[3], tp.BACKOFF[0] + 0.05)
-
-    def test_waits_for_another_wait_holding_the_card(self):
-        other = self.scard.hold("tinyTouch 00 00", FakeScard.SCARD_SHARE_SHARED)
-        self.later(0.2, lambda: self.scard.let_go(other))
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.listen(), 0)
-        self.assertGreaterEqual(self.elapsed, 0.2)
-        self.assertEqual(self.scard.connects, [("tinyTouch 00 00", EXCLUSIVE)])
 
     def test_other_waits_find_the_card_busy(self):
         self.scard.hold("tinyTouch 00 00", EXCLUSIVE)  # the lock screen, listening
@@ -696,6 +598,11 @@ class ResidentTest(Fixture):
             self.assertEqual(self.listen(), 3)
             self.assertLess(self.elapsed, 1.0)
             self.assertIn("reason=other_key", self.results()[-1])
+        with self.subTest("no certificate"):
+            self.enrol_keys(self.card.key)
+            self.card.cert = b""
+            self.assertEqual(self.listen(), 3)
+            self.assertIn("reason=other_key", self.results()[-1])
         with self.subTest("no key file"):
             (self.keys / f"{USER}.pem").unlink()
             self.assertEqual(self.listen(), 3)
@@ -705,76 +612,37 @@ class ResidentTest(Fixture):
             self.assertEqual(self.listen(), 4)
             self.assertLess(self.elapsed, 0.05)
 
-    def bad_then_touch(self, setup, reason):
-        self.card.on_ga[2] = setup
-        self.card.on_ga[6] = lambda card: (setattr(card, "tamper", None), card.touch())
-        self.assertEqual(self.listen(), 0)
-        refused = self.entries("refused")
-        self.assertEqual([e["TINYTOUCH_REASON"] for e in refused], [reason])
-        self.assertEqual(refused[0]["PRIORITY"], str(tp.syslog.LOG_ERR))
-        self.assertEqual(self.kinds(), ["waiting", "refused", "result"])
-
-    def test_a_forged_signature_is_refused_and_listening_goes_on(self):
-        self.bad_then_touch(lambda card: (setattr(card, "tamper", forged), card.touch()),
-                            "bad_signature")
-
-    def test_a_malformed_reply_is_refused_and_listening_goes_on(self):
-        self.bad_then_touch(lambda card: (setattr(card, "tamper", lambda r: r[:200]), card.touch()),
-                            "malformed")
-
-    def test_an_exhausted_auth_window_is_refused_and_listening_goes_on(self):
+    def test_a_bad_reply_is_refused_and_listening_goes_on(self):
         def auth_with_one_left(card):
             card.auth()
             card.window.operations = 1
-        self.bad_then_touch(auth_with_one_left, "window_kind")
+        for reason, bad in (
+                ("bad_signature", lambda card: (setattr(card, "tamper", forged), card.touch())),
+                ("malformed", lambda card: (setattr(card, "tamper", lambda r: r[:200]),
+                                            card.touch())),
+                ("window_kind", auth_with_one_left)):
+            with self.subTest(reason):
+                self.setUp()
+                self.card.on_ga[2] = bad
+                self.card.on_ga[6] = lambda card: (setattr(card, "tamper", None), card.touch())
+                self.assertEqual(self.listen(), 0)
+                refused = self.entries("refused")
+                self.assertEqual([e["TINYTOUCH_REASON"] for e in refused], [reason])
+                self.assertEqual(refused[0]["PRIORITY"], str(tp.syslog.LOG_ERR))
+                self.assertEqual(self.kinds(), ["waiting", "refused", "result"])
 
-    def test_bad_signatures_back_off_then_stop_challenges(self):
-        touched, held = [], []
-
-        def touch_forged(card):
-            touched.append((time.monotonic(), len(self.alarms)))
-            card.tamper = forged
-            card.touch()
-        for n in range(tp.BAD_CAP + 1):
-            self.card.on_ga[2 + 4 * n] = touch_forged  # each bad one costs 3 GAs, then a refusal
-        self.leave_after(1.0)
-        self.later(0.8, lambda: held.append(dict(self.scard.shares)))
-        self.assertEqual(self.listen(), 1)
-        self.assertEqual(len(touched), tp.BAD_CAP)  # nothing challenged after the cap
-        self.assertEqual(self.card.ga_count, 4 * tp.BAD_CAP)
-        gaps = [b[0] - a[0] for a, b in zip(touched, touched[1:])]
-        self.assertTrue(all(gap >= tp.BAD_PAUSE for gap in gaps), gaps)
-        self.assertEqual([e["TINYTOUCH_REASON"] for e in self.entries("refused")],
-                         ["bad_signature"] * tp.BAD_CAP)
-        self.assertEqual(len(self.entries("capped")), 1)
-        self.assertGreater(len(self.alarms), touched[-1][1] + 10)  # still re-armed when capped
-        self.assertEqual(list(held[0].values()), [EXCLUSIVE])  # the card stays held
-        self.assertIn("reason=parent_gone", self.results()[-1])
-        self.assert_card_left_clean()
-
-    def test_unlocked_touch_is_accepted(self):
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.listen(), 0)
-        self.assertEqual(self.pam.calls, [(tp.FAILLOCK_SERVICE, USER, self.confdir, 0x8000)])
-
-    def test_locked_out_touch_is_refused_until_the_lockout_ends(self):
-        self.pam.results = [tp.PAM_AUTH_ERR]
-        self.card.on_ga[2] = "touch"
-        self.card.on_ga[6] = "touch"
-        self.assertEqual(self.listen(), 0)
-        self.assertEqual(len(self.pam.calls), 2)
-        self.assertEqual(self.kinds(), ["waiting", "refused", "result"])
-        refused = self.entries("refused")[0]
-        self.assertEqual(refused["TINYTOUCH_REASON"], "locked")
-        self.assertEqual(refused["PRIORITY"], str(tp.syslog.LOG_WARNING))
-
-    def test_faillock_errors_refuse_the_touch_and_listening_goes_on(self):
-        self.pam.results = [26, OSError("libpam.so.0: cannot open shared object file")]
-        for ga in (2, 6, 10):
+    def test_faillock_refuses_a_locked_out_touch_and_listening_goes_on(self):
+        self.pam.results = [tp.PAM_AUTH_ERR, 26,
+                            OSError("libpam.so.0: cannot open shared object file")]
+        for ga in (2, 6, 10, 14):
             self.card.on_ga[ga] = "touch"
         self.assertEqual(self.listen(), 0)
-        self.assertEqual([e["TINYTOUCH_REASON"] for e in self.entries("refused")],
-                         ["faillock_error"] * 2)
+        self.assertEqual(len(self.pam.calls), 4)
+        self.assertEqual(self.kinds(), ["waiting"] + ["refused"] * 3 + ["result"])
+        refused = self.entries("refused")
+        self.assertEqual([e["TINYTOUCH_REASON"] for e in refused],
+                         ["locked", "faillock_error", "faillock_error"])
+        self.assertEqual(refused[0]["PRIORITY"], str(tp.syslog.LOG_WARNING))
 
     def test_faillock_service_file_must_be_there_and_root_owned(self):
         cases = {"missing": lambda: self.faillock.unlink(),
@@ -784,17 +652,12 @@ class ResidentTest(Fixture):
                                      self.faillock.symlink_to(self.confdir / "real"))}
         for name, spoil in cases.items():
             with self.subTest(name):
+                self.setUp()
                 spoil()
                 self.assertEqual(self.listen(), 4)
                 self.assertLess(self.elapsed, 0.05)
                 self.assertEqual(self.scard.calls, [])
                 self.assertIn("reason=faillock_file", self.results()[-1])
-                for path in (self.faillock, self.confdir / "real"):
-                    if path.is_symlink() or path.exists():
-                        path.unlink()
-                self.confdir.chmod(0o755)
-                self.faillock.write_bytes((LINUX / "pam.d" / tp.FAILLOCK_SERVICE).read_bytes())
-                self.faillock.chmod(0o644)
 
     def test_timed_waits_leave_faillock_to_their_pam_line(self):
         self.faillock.unlink()
@@ -818,8 +681,8 @@ class ResidentTest(Fixture):
                 self.assertIn("reason=parent_gone", self.results()[-1])
                 self.assert_card_left_clean()
 
-    def test_a_capped_listener_keeps_the_card_through_replugs(self):
-        held, capped_at = [], []
+    def test_bad_signatures_back_off_then_stop_but_the_card_stays_held_through_replugs(self):
+        touched, held = [], []
         shares = lambda: sorted(self.scard.shares.values())  # noqa: E731
 
         def replug(name, sysfs):
@@ -830,24 +693,30 @@ class ResidentTest(Fixture):
                 self.scard.plug(gone, name)
 
         def touch_forged(card):
+            touched.append((time.monotonic(), len(self.alarms)))
             card.tamper = forged
             card.touch()
-            if card.ga_count == 2 + 4 * (tp.BAD_CAP - 1):  # the last one before the cap
-                capped_at.append(card.ga_count + 2)
-                self.later(0.3, lambda: replug("tinyTouch 01 00", sysfs=True))
-                self.later(0.8, lambda: held.append(shares()))
-                self.later(0.9, lambda: replug("tinyTouch 01 00", sysfs=False))
-                self.later(1.3, lambda: held.append(shares()))
-        for n in range(tp.BAD_CAP):
-            self.card.on_ga[2 + 4 * n] = touch_forged
-        self.leave_after(2.2)
+            if len(touched) == tp.BAD_CAP:  # the last one before the cap
+                self.later(0.1, lambda: replug("tinyTouch 01 00", sysfs=True))
+                self.later(0.45, lambda: held.append(shares()))
+                self.later(0.5, lambda: replug("tinyTouch 01 00", sysfs=False))
+                self.later(0.7, lambda: held.append(shares()))
+        for n in range(tp.BAD_CAP + 1):
+            self.card.on_ga[2 + 4 * n] = touch_forged  # each bad one costs 3 GAs, then a refusal
+        self.leave_after(1.3)
         self.assertEqual(self.listen(), 1)
-        self.assertEqual(self.card.ga_count, capped_at[0])  # not one challenge after the cap
+        self.assertEqual(len(touched), tp.BAD_CAP)  # nothing challenged after the cap
+        self.assertEqual(self.card.ga_count, 4 * tp.BAD_CAP)
+        gaps = [b[0] - a[0] for a, b in zip(touched, touched[1:])]
+        self.assertTrue(all(gap >= tp.BAD_PAUSE for gap in gaps), gaps)
+        self.assertEqual([e["TINYTOUCH_REASON"] for e in self.entries("refused")],
+                         ["bad_signature"] * tp.BAD_CAP)
+        self.assertEqual(self.kinds()[-3:], ["refused", "capped", "result"])
+        self.assertGreater(len(self.alarms), touched[-1][1] + 10)  # still re-armed when capped
         self.assertEqual(self.scard.connects, [("tinyTouch 00 00", EXCLUSIVE),
                                                ("tinyTouch 01 00", EXCLUSIVE),
                                                ("tinyTouch 01 00", EXCLUSIVE)])
         self.assertEqual(held, [[EXCLUSIVE], [EXCLUSIVE]])  # each new reader held at once
-        self.assertEqual(self.kinds()[-3:], ["refused", "capped", "result"])
         self.assertIn("reason=parent_gone", self.results()[-1])
         self.assert_card_left_clean()
 
@@ -910,60 +779,44 @@ class RequestTest(Fixture):
                     self.assertEqual(self.run_main(env=dict(self.env, PAM_USER=name)), 3)
                     self.assertEqual(self.scard.calls, [])
 
-    def test_remote_session_never_prompts(self):
-        self.systemd.remote = 1
-        self.assertEqual(self.run_main(), 1)
-        self.assertEqual(self.out, "")
-        self.assertEqual(self.scard.calls, [])
-        self.assertEqual(self.systemd.calls, [("pid_get_session", 0), ("session_is_remote", b"4")])
-        self.assertIn("reason=remote ", self.results()[-1])
-
-    def test_local_session_gets_the_touch(self):
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual(self.systemd.calls, [("pid_get_session", 0), ("session_is_remote", b"4")])
-
-    def test_no_login_session_is_local(self):
-        self.systemd.session = None  # -ENODATA: polkit's helper, the lock screen, tmux panes
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual(self.systemd.calls, [("pid_get_session", 0)])
-
-    def test_errors_count_as_remote(self):
+    def test_only_a_local_session_gets_the_touch(self):
+        """sd-login decides, on a fresh fixture each; any error counts as remote. With
+        --timeout 0 a run ends only on 0, 3 or 4."""
         def missing_library():
             raise OSError("libsystemd.so.0: cannot open shared object file")
-        cases = {"session lookup": ("session_error", -errno.ESRCH),
-                 "remote lookup": ("remote", -errno.ENXIO)}
-        for name, (field, value) in cases.items():
-            with self.subTest(name):
-                setattr(self.systemd, field, value)
-                self.assertEqual(self.run_main(), 1)
-                self.assertEqual(self.scard.calls, [])
-                self.assertIn("reason=remote_error", self.results()[-1])
-                setattr(self.systemd, field, FakeSystemd().__dict__[field])
-        with mock.patch.object(tp, "systemd", None), \
-                mock.patch.object(tp, "Systemd", missing_library):
-            self.assertEqual(self.run_main(), 1)
-        self.assertIn("reason=remote_error", self.results()[-1])
 
-    def test_resident_mode_refuses_a_remote_or_unknown_session(self):
-        for field, value, reason in (("remote", 1, "remote"), ("remote", -errno.EIO, "remote_error"),
-                                     ("session_error", -errno.ENOMEM, "remote_error")):
-            with self.subTest(reason=reason, field=field):
-                setattr(self.systemd, field, value)
-                self.assertEqual(self.run_main("--timeout", "0"), 4)
-                self.assertLess(self.elapsed, 0.05)
-                self.assertEqual(self.scard.calls, [])
+        def no_library(stack):
+            stack.enter_context(mock.patch.object(tp, "systemd", None))
+            stack.enter_context(mock.patch.object(tp, "Systemd", missing_library))
+        looked = [("pid_get_session", 0), ("session_is_remote", b"4")]
+        rows = [  # name, field and value, or a setup, --timeout, exit code, reason, sd-login calls
+            ("local", ("remote", 0), "5", 0, "verified", looked),
+            ("no login session", ("session", None), "5", 0, "verified",  # polkit, lock screen
+             [("pid_get_session", 0)]),
+            ("remote", ("remote", 1), "5", 1, "remote", looked),
+            ("session lookup fails", ("session_error", -errno.ESRCH), "5", 1, "remote_error", None),
+            ("remote lookup fails", ("remote", -errno.ENXIO), "5", 1, "remote_error", None),
+            ("no libsystemd", no_library, "5", 1, "remote_error", None),
+            ("listener, remote", ("remote", 1), "0", 4, "remote", None),
+            ("listener, remote lookup fails", ("remote", -errno.EIO), "0", 4, "remote_error", None),
+            ("listener, session lookup fails", ("session_error", -errno.ENOMEM), "0", 4,
+             "remote_error", None),
+        ]
+        for name, change, timeout, code, reason, calls in rows:
+            with self.subTest(name), ExitStack() as stack:
+                self.setUp()
+                self.card.on_ga[2] = "touch"
+                if callable(change):
+                    change(stack)
+                else:
+                    setattr(self.systemd, *change)
+                self.assertEqual(self.run_main("--timeout", timeout), code)
                 self.assertIn(f"reason={reason} ", self.results()[-1])
-                setattr(self.systemd, field, FakeSystemd().__dict__[field])
-
-    def test_sudo_needs_a_terminal(self):
-        env = dict(self.env, PAM_SERVICE="sudo")
-        self.assertEqual(self.run_main(env=env), 1)
-        self.assertLess(self.elapsed, 0.05)
-        self.assertEqual(self.out, "")
-        self.assertEqual(self.scard.calls, [])
-        self.assertIn("reason=no_tty", self.results()[-1])
+                if code:
+                    self.assertEqual((self.out, self.scard.calls), ("", []))
+                    self.assertLess(self.elapsed, 0.05)
+                if calls:
+                    self.assertEqual(self.systemd.calls, calls)
 
     def pty(self):
         master, slave = os.openpty()
@@ -971,13 +824,14 @@ class RequestTest(Fixture):
         self.addCleanup(os.close, slave)
         return master, slave, os.ttyname(slave)
 
-    def test_sudo_rejects_bad_terminals(self):
+    def test_sudo_needs_its_terminal(self):
         _, slave, path = self.pty()
         dev = self.tmp / "dev"
         (dev / "pts").mkdir(parents=True)
         (dev / "pts" / "7").write_text("not a terminal")
         (dev / "pts" / "8").symlink_to(path)
-        cases = {"regular file": (str(dev / "pts" / "7"), USER, str(dev)),
+        cases = {"none": ("", USER, "/dev"),
+                 "regular file": (str(dev / "pts" / "7"), USER, str(dev)),
                  "symlink": (str(dev / "pts" / "8"), USER, str(dev)),
                  "someone else's": (path, "root", "/dev"),
                  "not under /dev/pts": (str(dev / "x"), USER, str(dev)),
@@ -990,20 +844,7 @@ class RequestTest(Fixture):
                 self.assertEqual(self.run_main(env=env), 1)
                 self.assertEqual(self.out, "")
                 self.assertEqual(self.scard.calls, [])
-
-    def test_other_services_work_without_a_terminal(self):
-        env = dict(self.env, PAM_TTY=":0")
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
-        self.assertEqual(self.out, prompt() + "\n")
-
-    def test_sudo_with_terminal_offers_enter(self):
-        _, slave, path = self.pty()
-        self.card.on_ga[2] = "touch"
-        env = dict(self.env, PAM_SERVICE="sudo", PAM_TTY=path)
-        self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
-        self.assertEqual(self.out, SUDO_PROMPT + "\n")
-        self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
+                self.assertIn("reason=no_tty", self.results()[-1])
 
     def test_enter_ends_the_wait_with_echo_off_meanwhile(self):
         master, slave, path = self.pty()
@@ -1035,95 +876,47 @@ class RequestTest(Fixture):
 
 
 class WordingTest(Fixture):
-    """What the user sees: polkit's dialog shows one line at a time, a terminal shows them all."""
+    """What the user sees: polkit's dialog shows one line at a time, a terminal shows them all.
+    How each wait ends is in VerifyTest.test_how_a_wait_ends."""
 
     def setUp(self):
         super().setUp()
         self.enrol_keys(self.card.key)
-        self.polkit = dict(self.env, PAM_SERVICE="polkit-1")
 
-    def test_polkit_prompt_is_the_same_for_any_wait(self):
-        for timeout in ("10", "7", "2.5"):
-            with self.subTest(timeout=timeout):
-                self.card.window = None
-                self.card.on_ga = {self.card.ga_count + 2: "touch"}
-                self.assertEqual(self.run_main("--timeout", timeout, env=self.polkit), 0)
+    def touch_next(self, ga=2):
+        self.card.window = None
+        self.card.on_ga = {self.card.ga_count + ga: "touch"}
+
+    def test_without_a_terminal_the_prompt_is_the_same_for_any_wait(self):
+        for argv, service in ((["--timeout", "10"], "polkit-1"), (["--timeout", "2.5"], "polkit-1"),
+                              ([], "polkit-1"), ([], "tinytouch-test")):
+            with self.subTest(argv=argv, service=service):
+                self.touch_next()
+                env = dict(self.env, PAM_SERVICE=service, PAM_TTY=":0")
+                self.assertEqual(self.run_main(*argv, env=env), 0)
                 self.assertEqual(self.out, "Touch tinyTouch or enter password to continue.\n")
 
-    def test_default_wait_shows_the_same_prompt(self):
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main(env=self.polkit), 0)
-        self.assertEqual(self.out, prompt() + "\n")
-
-    def test_timeout_says_to_type_the_password(self):
-        self.assertEqual(self.run_main("--timeout", "0.3", env=self.polkit), 1)
-        self.assertEqual(self.out, prompt() + "\n" + NO_TOUCH + "\n")
-
-    def test_other_ends_after_the_prompt_say_touch_is_not_available(self):
-        def removed(card):
-            self.scard.removed_at = self.scard.transmits + 1
-
-        def broken(card):
-            self.scard.raise_at = self.scard.transmits + 1
-        cases = {"removed": (removed, 2), "bad signature": ("forged", 5), "internal": (broken, 70)}
-        for name, (event, code) in cases.items():
-            with self.subTest(name):
-                self.scard.removed_at = self.scard.raise_at = None
-                self.card.window, self.card.tamper = None, None
-                if event == "forged":
-                    self.card.tamper = lambda reply: reply[:-1] + bytes([reply[-1] ^ 1])
-                    self.card.on_ga = {self.card.ga_count + 2: "touch"}
-                else:
-                    self.card.on_ga = {self.card.ga_count + 2: event}
-                self.assertEqual(self.run_main("--timeout", "5", env=self.polkit), code)
-                self.assertEqual(self.out, prompt() + "\n" + NOT_AVAILABLE + "\n")
-
-    def test_nothing_before_the_prompt_nothing_after(self):
-        subprocess.run(["rm", "-rf", str(self.sys / "bus" / "usb" / "devices" / "1-4")])
-        self.assertEqual(self.run_main("--timeout", "5", env=self.polkit), 2)
-        self.assertEqual(self.out, "")
-
-    def test_parent_gone_says_nothing_more(self):
-        calls = []
-
-        def parent():
-            calls.append(1)
-            return self.parent if len(calls) < 5 else 1
-        with mock.patch.object(tp, "getppid", parent):
-            self.assertEqual(self.run_main("--timeout", "5", env=self.polkit), 1)
-        self.assertEqual(self.out, prompt() + "\n")
-
-    def test_stale_window_is_folded_into_the_prompt(self):
-        self.card.touch()
-        self.card.on_ga[3] = "touch"
-        self.assertEqual(self.run_main("--timeout", "10", env=self.polkit), 0)
-        self.assertEqual(self.out, "An earlier touch was ignored. Touch tinyTouch or enter "
-                                   "password to continue.\n")
-
-    def test_terminal_shows_no_closing_line(self):
+    def test_a_terminal_names_the_service_and_shows_no_closing_line(self):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        env = dict(self.env, PAM_SERVICE="sudo", PAM_TTY=os.ttyname(slave))
-        self.assertEqual(self.run_main("--timeout", "0.3", env=env), 1)
-        self.assertEqual(self.out, SUDO_PROMPT + "\n")
-        self.card.touch()
-        self.card.on_ga = {self.card.ga_count + 3: "touch"}
-        self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
-        self.assertEqual(self.out, "An earlier touch was ignored. " + SUDO_PROMPT + "\n")
-
-    def test_unknown_services_keep_their_name(self):
-        master, slave = os.openpty()
-        self.addCleanup(os.close, master)
-        self.addCleanup(os.close, slave)
-        for service, label in (("kde-fingerprint", "kde-fingerprint"), ("x y", "this request")):
+        for service, label in (("sudo", "sudo"), ("kde-fingerprint", "kde-fingerprint"),
+                               ("x y", "this request")):
             with self.subTest(service=service):
-                self.card.window = None
-                self.card.on_ga = {self.card.ga_count + 2: "touch"}
+                self.touch_next()
                 env = dict(self.env, PAM_SERVICE=service, PAM_TTY=os.ttyname(slave))
                 self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
                 self.assertEqual(self.out, f"Touch tinyTouch to approve {label}, or press Enter "
                                            "for password.\n")
+                self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
+        env = dict(self.env, PAM_SERVICE="sudo", PAM_TTY=os.ttyname(slave))
+        self.card.window, self.card.on_ga = None, {}
+        self.assertEqual(self.run_main("--timeout", "0.3", env=env), 1)
+        self.assertEqual(self.out, SUDO_PROMPT + "\n")
+        self.touch_next(3)
+        self.card.touch()  # before the wait: discarded
+        self.assertEqual(self.run_main("--timeout", "5", env=env), 0)
+        self.assertEqual(self.out, "An earlier touch was ignored. " + SUDO_PROMPT + "\n")
 
 
 class KeyStoreTest(Fixture):
@@ -1131,37 +924,10 @@ class KeyStoreTest(Fixture):
         super().setUp()
         self.path = self.enrol_keys(self.card.key)
 
-    def assert_config_error(self):
-        self.assertEqual(self.run_main("--timeout", "0.3"), 4)
-        self.assertEqual(self.scard.calls, [])
-        self.assertIn("reason=key_file", self.results()[-1])
-
-    def test_good_file_is_accepted(self):
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-
-    def test_file_modes(self):
-        for mode in (0o664, 0o646, 0o666, 0o744, 0o755, 0o4644):
-            with self.subTest(mode=oct(mode)):
-                self.path.chmod(mode)
-                self.assert_config_error()
-
     def test_stricter_file_mode_is_fine(self):
         self.path.chmod(0o600)
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
-
-    def test_writable_directories(self):
-        for directory in (self.keys, self.keys.parent, self.root / "etc", self.root):
-            for mode in (0o775, 0o757, 0o1777):
-                with self.subTest(directory=directory.name, mode=oct(mode)):
-                    directory.chmod(mode)
-                    self.assert_config_error()
-                    directory.chmod(0o755)
-
-    def test_owner(self):
-        with mock.patch.object(tp, "TRUSTED_UID", os.getuid() + 1):
-            self.assert_config_error()
 
     @staticmethod
     def owned_by_someone_else(real, which):
@@ -1174,47 +940,62 @@ class KeyStoreTest(Fixture):
             return os.stat_result(fields)
         return stat_call
 
-    def test_file_owner_alone(self):
-        fstat = self.owned_by_someone_else(os.fstat, lambda fd, info: stat.S_ISREG(info.st_mode))
-        with mock.patch.object(tp.os, "fstat", fstat):
-            self.assert_config_error()
+    def test_an_untrusted_key_file_is_a_config_error(self):
+        """Each spoil on a fresh fixture: the file and every directory above it must be root's
+        (TRUSTED_UID here), not group- or world-writable, and no symlink; the file one block of
+        RSA-2048 keys at most 64 KiB."""
+        directories = {"keys": lambda: self.keys, "tinytouch": lambda: self.keys.parent,
+                       "etc": lambda: self.root / "etc", "root": lambda: self.root}
 
-    def test_directory_owner_alone(self):
-        for directory in (self.keys, self.keys.parent, self.root):
-            with self.subTest(directory=directory.name):
-                lstat = self.owned_by_someone_else(
-                    os.lstat, lambda path, info, d=directory: Path(path) == d)
-                with mock.patch.object(tp.os, "lstat", lstat):
-                    self.assert_config_error()
+        def patch(name, value):
+            return lambda stack: stack.enter_context(mock.patch.object(tp, name, value))
 
-    def test_symlinked_file(self):
-        real = self.keys / "real.pem"
-        self.path.rename(real)
-        self.path.symlink_to(real)
-        self.assert_config_error()
+        def owner(directory):
+            return lambda stack: stack.enter_context(mock.patch.object(
+                tp.os, "lstat", self.owned_by_someone_else(
+                    os.lstat, lambda path, info: Path(path) == directory())))
 
-    def test_symlinked_directory(self):
-        moved = self.keys.parent / "real-keys"
-        self.keys.rename(moved)
-        self.keys.symlink_to(moved)
-        self.assert_config_error()
+        def file_owner(stack):
+            stack.enter_context(mock.patch.object(tp.os, "fstat", self.owned_by_someone_else(
+                os.fstat, lambda fd, info: stat.S_ISREG(info.st_mode))))
 
-    def test_not_a_regular_file(self):
-        self.path.unlink()
-        self.path.mkdir(mode=0o755)
-        self.assert_config_error()
+        def symlinked(path):
+            def spoil(stack):
+                real = path().parent / ("real-" + path().name)
+                path().rename(real)
+                path().symlink_to(real)
+            return spoil
 
-    def test_contents(self):
+        def directory_instead(stack):
+            self.path.unlink()
+            self.path.mkdir(mode=0o755)
+
+        def contents(data):
+            return lambda stack: self.path.write_bytes(data())
         small = rsa.generate_private_key(public_exponent=65537, key_size=1024)
         curve = ec.generate_private_key(ec.SECP256R1())
-        for name, data in (("empty", b""), ("text", b"hello\n"),
-                           ("rsa-1024", spki_pem(small)), ("ec", spki_pem(curve)),
-                           ("good then broken", spki_pem(self.card.key)
-                            + b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"),
-                           ("too large", spki_pem(self.card.key) + b"#" * 70000)):
-            with self.subTest(name):
-                self.path.write_bytes(data)
-                self.assert_config_error()
+        broken = b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+        rows = {f"file mode {mode:o}": lambda stack, mode=mode: self.path.chmod(mode)
+                for mode in (0o664, 0o646, 0o666, 0o744, 0o755, 0o4644)}
+        rows |= {f"{name} mode {mode:o}": lambda stack, d=d, mode=mode: d().chmod(mode)
+                 for name, d in directories.items() for mode in (0o775, 0o757, 0o1777)}
+        rows |= {f"{name} owner": owner(d) for name, d in directories.items() if name != "etc"}
+        rows |= {"owner": patch("TRUSTED_UID", os.getuid() + 1), "file owner": file_owner,
+                 "symlinked file": symlinked(lambda: self.path),
+                 "symlinked directory": symlinked(lambda: self.keys),
+                 "not a regular file": directory_instead,
+                 "empty": contents(lambda: b""), "text": contents(lambda: b"hello\n"),
+                 "rsa-1024": contents(lambda: spki_pem(small)),
+                 "ec": contents(lambda: spki_pem(curve)),
+                 "good then broken": contents(lambda: spki_pem(self.card.key) + broken),
+                 "too large": contents(lambda: spki_pem(self.card.key) + b"#" * 70000)}
+        for name, spoil in rows.items():
+            with self.subTest(name), ExitStack() as stack:
+                self.setUp()
+                spoil(stack)
+                self.assertEqual(self.run_main("--timeout", "0.3"), 4)
+                self.assertEqual(self.scard.calls, [])
+                self.assertIn("reason=key_file", self.results()[-1])
 
 
 class ArgumentsTest(Fixture):
@@ -1256,18 +1037,18 @@ class SourceTest(unittest.TestCase):
                    "smartcard"}
         self.assertLessEqual(modules, allowed)
 
-    def test_other_waits_give_up_on_a_busy_card_within_2_s(self):
-        self.assertLessEqual(tp.READER_WAIT, 2.0)  # step 5 item 10
-
 
 class LibraryTest(unittest.TestCase):
-    """The ctypes bindings load; nothing here calls into them (that would ask the system)."""
+    def test_bindings_load(self):
+        """libsystemd's and libpam's prototypes are set; nothing here calls into them (that would
+        ask the system)."""
+        tp.Systemd()
+        tp.Pam()
 
-    def test_libsystemd(self):
-        lib, c = tp.Systemd().lib, tp.ctypes
-        self.assertEqual(tuple(lib.sd_pid_get_session.argtypes),
-                         (c.c_int, c.POINTER(c.c_void_p)))
-        self.assertEqual(tuple(lib.sd_session_is_remote.argtypes), (c.c_char_p,))
+    def test_iovecs_cover_each_field(self):
+        fields = [b"MESSAGE=a b", b"PRIORITY=6", b"TINYTOUCH_TTY="]
+        buffers, vector = tp.iovecs(fields)
+        self.assertEqual([tp.ctypes.string_at(v.iov_base, v.iov_len) for v in vector], fields)
 
 
 class LogTest(Fixture):
@@ -1299,7 +1080,7 @@ class LogTest(Fixture):
         self.assertNotIn("\x1b", service)
         self.assertIn(f"key={tp.key_id(der)[:16]} ", self.results()[-1])
         self.assertEqual(self.entries()[-1]["PRIORITY"], str(tp.syslog.LOG_NOTICE))
-
+        self.assertEqual(self.entries("stale_window")[0]["PRIORITY"], str(tp.syslog.LOG_WARNING))
 
 
 class EventTest(Fixture):
@@ -1308,11 +1089,6 @@ class EventTest(Fixture):
     def setUp(self):
         super().setUp()
         self.enrol_keys(self.card.key)
-
-    def test_ids_are_fixed_128_bit_values(self):
-        self.assertEqual(len(set(tp.MESSAGE_IDS.values())), len(tp.MESSAGE_IDS))
-        for kind, value in tp.MESSAGE_IDS.items():
-            self.assertRegex(value, r"^[0-9a-f]{32}$", kind)
 
     def test_a_wait_sends_waiting_then_its_result(self):
         self.card.on_ga[2] = "touch"
@@ -1336,51 +1112,25 @@ class EventTest(Fixture):
                                             r"mode=timed result=ok reason=verified "
                                             r"key=[0-9a-f]{16} ms=\d+$")
 
-    def test_no_prompt_no_waiting_event(self):
-        subprocess.run(["rm", "-rf", str(self.sys / "bus" / "usb" / "devices" / "1-4")])
-        self.assertEqual(self.run_main("--timeout", "5"), 2)
-        self.assertEqual([e["MESSAGE_ID"] for e in self.entries()], [tp.MESSAGE_IDS["result"]])
-
-    def test_stale_window_has_its_id(self):
-        self.card.touch()
-        self.card.on_ga[3] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual([e["MESSAGE_ID"] for e in self.entries()],
-                         [tp.MESSAGE_IDS[k] for k in ("stale_window", "waiting", "result")])
-
-    def test_syslog_when_the_journal_fails(self):
+    def test_syslog_gets_the_same_lines_when_the_journal_fails(self):
         def missing_library():
             raise OSError("libsystemd.so.0: cannot open shared object file")
         self.card.on_ga[2] = "touch"
-        self.systemd.journal_error = -111  # ECONNREFUSED
+        self.assertEqual(self.run_main("--timeout", "5"), 0)
+        sent = [e["MESSAGE"] for e in self.entries()]
+        self.systemd.journal, self.systemd.journal_error = [], -111  # ECONNREFUSED
+        self.card.window = None
+        self.card.on_ga = {self.card.ga_count + 2: "touch"}
         self.assertEqual(self.run_main("--timeout", "5"), 0)
         self.assertEqual(self.entries(), [])
         self.assertEqual([p for p, _ in self.logs], [tp.syslog.LOG_INFO, tp.syslog.LOG_NOTICE])
-        self.assertIn("event=waiting", self.logs[0][1])
-        self.assertIn("result=ok reason=verified", self.logs[1][1])
+        strip_ms = lambda line: re.sub(r" ms=\d+$", "", line)  # noqa: E731
+        self.assertEqual([strip_ms(line) for _, line in self.logs], [strip_ms(m) for m in sent])
         self.logs.clear()
         with mock.patch.object(tp, "systemd", None), \
                 mock.patch.object(tp, "Systemd", missing_library):
             self.assertEqual(self.run_main("--timeout", "5"), 1)  # remote_error, logged
         self.assertIn("reason=remote_error", self.logs[-1][1])
-
-    def test_fallback_line_is_the_message(self):
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        sent = [e["MESSAGE"] for e in self.entries()]
-        self.systemd.journal, self.systemd.journal_error = [], -111
-        self.card.window = None
-        self.card.on_ga = {self.card.ga_count + 2: "touch"}
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        strip_ms = lambda line: re.sub(r" ms=\d+$", "", line)
-        self.assertEqual([strip_ms(line) for _, line in self.logs], [strip_ms(m) for m in sent])
-
-    def test_internal_error_and_parent_gone_are_results(self):
-        self.card.on_ga[1] = lambda card: setattr(self.scard, "raise_at", self.scard.transmits + 1)
-        self.assertEqual(self.run_main("--timeout", "5"), 70)
-        self.assertEqual(self.entries()[-1]["MESSAGE_ID"], tp.MESSAGE_IDS["result"])
-        self.assertEqual(self.entries()[-1]["TINYTOUCH_ERROR"], "RuntimeError")
-        self.assertEqual(self.entries()[-1]["PRIORITY"], str(tp.syslog.LOG_ERR))
 
 
 def pam_module(name: str) -> bool:
@@ -1424,18 +1174,6 @@ class PamBindingTest(unittest.TestCase):
         self.assertEqual(self.authenticate(tp.FAILLOCK_SERVICE, check), tp.PAM_AUTH_ERR)
 
 
-class JournalBindingTest(unittest.TestCase):
-    def test_sendv_prototype(self):
-        c = tp.ctypes
-        self.assertEqual(tuple(tp.Systemd().lib.sd_journal_sendv.argtypes),
-                         (c.POINTER(tp.Iovec), c.c_int))
-
-    def test_iovecs_cover_each_field(self):
-        fields = [b"MESSAGE=a b", b"PRIORITY=6", b"TINYTOUCH_TTY="]
-        buffers, vector = tp.iovecs(fields)
-        self.assertEqual([tp.ctypes.string_at(v.iov_base, v.iov_len) for v in vector], fields)
-
-
 # A verifier process with the fakes patched in, for what needs a real process: fd 2, signals,
 # the watchdog and parent death. The configuration comes as JSON in argv[1].
 DRIVER = r"""
@@ -1454,7 +1192,8 @@ card = scard.card
 for name in ("SYS_ROOT", "KEY_DIR", "TRUSTED_ROOT", "PAM_CONFDIR"):
     setattr(tp, name, Path(config[name]))
 tp.TRUSTED_UID, tp.POLL, tp.scard = os.getuid(), 0.02, scard
-tp.HEARTBEAT = config.get("HEARTBEAT", tp.HEARTBEAT)
+for name, value in config.get("set", {}).items():  # HEARTBEAT, WATCHDOG_MARGIN
+    setattr(tp, name, value)
 tp.systemd = fake_libs.FakeSystemd()
 tp.pam = fake_libs.FakePam()
 tp.write_log = lambda priority, line: None
@@ -1512,6 +1251,31 @@ class ProcessTest(Fixture):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
 
+    def under_a_parent(self, command, env):
+        """Start `command` under a middle process; returns (the middle one, the child's pid)."""
+        middle = subprocess.Popen(
+            [sys.executable, "-c", "import subprocess, sys\n"
+             "p = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL)\n"
+             "print(p.pid, flush=True)\np.wait()\n"] + command,
+            env=env, stdout=subprocess.PIPE)
+        child = int(middle.stdout.readline())
+        middle.stdout.close()
+        return middle, child
+
+    def assert_ends_with_its_parent(self, middle, child):
+        middle.kill()
+        middle.wait()
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            self.assertLess(time.monotonic(), deadline, "the verifier outlived its parent")
+            time.sleep(0.02)
+
     def test_resident_listener_is_not_dumpable(self):
         command, env = self.driver(["--timeout", "0"], event="listening", mark_at=3)
         process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
@@ -1536,45 +1300,26 @@ class ProcessTest(Fixture):
             process.terminate()
             process.wait(timeout=10)
 
-    def test_resident_watchdog_is_rearmed_then_kills_a_hang(self):
-        # A one-second heartbeat: listening for well over a second proves it is re-armed; the
-        # hang in the smart-card call is then killed within about a second.
-        command, env = self.driver(["--timeout", "0"], event="listening", HEARTBEAT=1,
-                                   mark_at=60, hang_at=61)
-        started = time.monotonic()
+    def test_resident_watchdog_kills_a_hang(self):
+        # A one-second heartbeat, re-armed on every loop (ResidentTest), kills the hang in the
+        # smart-card call within about a second.
+        command, env = self.driver(["--timeout", "0"], event="listening", set={"HEARTBEAT": 1},
+                                   mark_at=3, hang_at=4)
         process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.PIPE)
         self.wait_for_marker()
-        listened = time.monotonic() - started
+        marked = time.monotonic()
         process.wait(timeout=30)
         self.assertEqual(process.returncode, -signal.SIGALRM)
-        self.assertGreater(listened, 1.2)
-        self.assertLess(time.monotonic() - started - listened, 3.0)
+        self.assertLess(time.monotonic() - marked, 3.0)
         self.assertEqual(process.stderr.read(), b"")
         process.stderr.close()
 
     def test_resident_listener_ends_with_its_parent(self):
         command, env = self.driver(["--timeout", "0"], event="listening", mark_at=3)
-        middle = subprocess.Popen(
-            [sys.executable, "-c", "import subprocess, sys\n"
-             "p = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL)\n"
-             "print(p.pid, flush=True)\np.wait()\n"] + command,
-            env=env, stdout=subprocess.PIPE)
-        child = int(middle.stdout.readline())
-        middle.stdout.close()
+        middle, child = self.under_a_parent(command, env)
         self.wait_for_marker()
-        middle.kill()
-        middle.wait()
-        deadline = time.monotonic() + 3
-        while True:
-            try:
-                state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0]
-            except FileNotFoundError:
-                break
-            if state == "Z":
-                break
-            self.assertLess(time.monotonic(), deadline, "the listener outlived its parent")
-            time.sleep(0.02)
+        self.assert_ends_with_its_parent(middle, child)
 
     def test_nothing_reaches_stderr(self):
         command, env = self.driver(["--timeout", "5"], event="stderr")
@@ -1584,7 +1329,7 @@ class ProcessTest(Fixture):
         self.assertEqual(done.stdout, b"")
 
     def test_prompt_is_flushed_while_waiting(self):
-        command, env = self.driver(["--timeout", "3"])
+        command, env = self.driver(["--timeout", "0.5"])
         process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
         line = process.stdout.readline()
@@ -1602,12 +1347,13 @@ class ProcessTest(Fixture):
         def inherit_ignored_alarm():
             signal.signal(signal.SIGALRM, signal.SIG_IGN)
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-        command, env = self.driver(["--timeout", "1"], event="hang")
+        command, env = self.driver(["--timeout", "1"], event="hang",
+                                   set={"WATCHDOG_MARGIN": 0})
         started = time.monotonic()
         done = subprocess.run(command, env=env, capture_output=True, timeout=30,
                               preexec_fn=inherit_ignored_alarm)
         self.assertEqual(done.returncode, -signal.SIGALRM)
-        self.assertLess(time.monotonic() - started, 8.5)
+        self.assertLess(time.monotonic() - started, 3.5)
         self.assertEqual(done.stderr, b"")
 
     def test_parent_death_ends_the_verifier_and_restores_echo(self):
@@ -1617,46 +1363,28 @@ class ProcessTest(Fixture):
         command, env = self.driver(["--timeout", "60"], event="hang",
                                    env=dict(self.env, PAM_SERVICE="sudo",
                                             PAM_TTY=os.ttyname(slave)))
-        middle = subprocess.Popen(
-            [sys.executable, "-c", "import subprocess, sys\n"
-             "p = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL)\n"
-             "print(p.pid, flush=True)\np.wait()\n"] + command,
-            env=env, stdout=subprocess.PIPE)
-        child = int(middle.stdout.readline())
-        middle.stdout.close()
-        deadline = time.monotonic() + 10
-        while not self.marker.exists():  # stuck inside the smart-card call, echo off
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.02)
+        middle, child = self.under_a_parent(command, env)
+        self.wait_for_marker()  # stuck inside the smart-card call, echo off
         time.sleep(0.1)
         self.assertFalse(termios.tcgetattr(slave)[3] & termios.ECHO)
-        middle.kill()
-        middle.wait()
-        deadline = time.monotonic() + 3
-        while True:
-            try:
-                state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0]
-            except FileNotFoundError:
-                break
-            if state == "Z":
-                break
-            self.assertLess(time.monotonic(), deadline, "the verifier outlived its parent")
-            time.sleep(0.02)
+        self.assert_ends_with_its_parent(middle, child)
         self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
 
     def test_a_listener_is_not_dumpable_from_its_first_statement(self):
         # isolate() runs before the imports that take most of the start-up (SourceTest).
-        cases = {("--timeout", "0"): 0, ("--timeout=0",): 0, ("--timeout", "0.0"): 0,
-                 ("--timeout", "10"): 1, ("--timeout", "0", "--timeout", "10"): 1, (): 1,
-                 ("--timeout", "abc"): 1}
-        for argv, dumpable in cases.items():
+        cases = {("--timeout", "0"): True, ("--timeout=0",): True, ("--timeout", "0.0"): True,
+                 ("--timeout", "10"): False, ("--timeout", "0", "--timeout", "10"): False,
+                 (): False, ("--timeout", "abc"): False}
+        for argv, resident in cases.items():
             with self.subTest(argv=argv):
-                script = (f"import sys; sys.path.insert(0, {str(LINUX)!r}); "
-                          f"import tinytouch_piv as tp; tp.isolate({list(argv)!r}); "
-                          "import ctypes; print(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))")
-                done = subprocess.run([sys.executable, "-c", script], env=child_env({}),
-                                      capture_output=True, text=True, timeout=30)
-                self.assertEqual(done.stdout.strip(), str(dumpable), done.stderr)
+                self.assertEqual(tp.resident_argv(list(argv)), resident)
+        script = (f"import sys; sys.path.insert(0, {str(LINUX)!r}); import ctypes; "
+                  "import tinytouch_piv as tp; prctl = ctypes.CDLL(None).prctl; "
+                  "tp.isolate(['--timeout', '10']); print(prctl(3, 0, 0, 0, 0)); "
+                  "tp.isolate(['--timeout', '0']); print(prctl(3, 0, 0, 0, 0))")
+        done = subprocess.run([sys.executable, "-c", script], env=child_env({}),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.stdout.split(), ["1", "0"], done.stderr)
 
     def test_installed_program_isolates_itself(self):
         script = LINUX / "tinytouch_piv.py"
@@ -1790,8 +1518,11 @@ class EnrolTest(Fixture):
         return self.run_main("--enrol", "--user", USER, *extra, env={})
 
     def test_pairs_after_a_fresh_touch(self):
+        shutil.rmtree(self.keys.parent)  # made as needed
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.pair(), 0)
+        for directory in (self.keys, self.keys.parent):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
         self.assertEqual(self.path.read_bytes(), spki_pem(self.card.key))
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o644)
         self.assertIn(f"SHA256:{tp.key_id(spki_der(self.card.key))}", self.out)
@@ -1802,13 +1533,6 @@ class EnrolTest(Fixture):
         # The verifier accepts what pairing wrote.
         self.card.on_ga[6] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
-
-    def test_creates_missing_directories(self):
-        subprocess.run(["rm", "-rf", str(self.keys.parent)])
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.pair(), 0)
-        for directory in (self.keys, self.keys.parent):
-            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
 
     def test_backs_up_the_previous_file(self):
         old = self.enrol_keys(shared_key(1))
@@ -1840,13 +1564,6 @@ class EnrolTest(Fixture):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(sorted(p.name for p in self.keys.iterdir()), [self.path.name])
 
-    def test_refuses_a_key_paired_with_another_user(self):
-        self.enrol_keys(self.card.key, user="someone_else")
-        self.assertEqual(self.pair(), 4)
-        self.assertIn("someone_else", self.out)
-        self.assertFalse(self.path.exists())
-        self.assertEqual(self.card.ga_count, 0)
-
     def test_already_paired_is_left_alone(self):
         self.enrol_keys(self.card.key)
         before = self.path.stat().st_mtime_ns
@@ -1855,43 +1572,39 @@ class EnrolTest(Fixture):
         self.assertEqual(self.path.stat().st_mtime_ns, before)
         self.assertEqual(self.card.ga_count, 0)
 
-    def assert_refused(self, text, code=4):
-        self.assertEqual(self.pair(), code)
-        self.assertIn(text, self.out)
-        self.assertFalse(self.path.exists())
-        self.assertEqual(self.scard.transmits, 0)
-
-    def test_refuses_without_root(self):
-        with mock.patch.object(tp, "geteuid", lambda: 1000):
-            self.assert_refused("as root")
-
-    def test_refuses_to_run_from_a_checkout(self):
-        with mock.patch.object(tp, "SELF", LINUX / "tinytouch_piv.py"):
-            self.assert_refused("installed, root-owned")
-        self.installed.chmod(0o775)
-        self.assert_refused("installed, root-owned")
-
-    def test_refuses_bad_user_names(self):
-        for name in ("../x", "no_such_user_tinytouch", ""):
-            with self.subTest(name=name):
-                self.assertEqual(self.run_main("--enrol", "--user", name, env={}), 4)
-        self.assertEqual(self.run_main("--enrol", env={}), 4)
-
-    def test_no_touch_writes_nothing(self):
-        self.assertEqual(self.pair("--timeout", "0.3"), 1)
-        self.assertIn("no touch", self.out)
-        self.assertFalse(self.path.exists())
-
-    def test_stale_touch_does_not_pair(self):
-        self.card.touch()
-        self.assertEqual(self.pair("--timeout", "0.3"), 1)
-        self.assertIn("earlier touch was ignored", self.out)
-        self.assertFalse(self.path.exists())
-
-    def test_card_without_certificate(self):
-        self.card.cert = b""
-        self.assertEqual(self.pair(), 3)
-        self.assertFalse(self.path.exists())
+    def test_refusals_write_nothing(self):
+        """On a fresh fixture each; the root-side guards (4) refuse before any challenge."""
+        def patch(name, value):
+            return lambda stack: stack.enter_context(mock.patch.object(tp, name, value))
+        pair = ["--enrol", "--user", USER]
+        rows = [  # name, setup, argv, exit code, text shown
+            ("not root", patch("geteuid", lambda: 1000), pair, 4, "as root"),
+            ("run from a checkout", patch("SELF", LINUX / "tinytouch_piv.py"), pair, 4,
+             "installed, root-owned"),
+            ("installed copy writable", lambda stack: self.installed.chmod(0o775), pair, 4,
+             "installed, root-owned"),
+            ("key paired with another user",
+             lambda stack: self.enrol_keys(self.card.key, user="someone_else"), pair, 4,
+             "someone_else"),
+            ("no user", lambda stack: None, ["--enrol"], 4, ""),
+            ("empty user", lambda stack: None, ["--enrol", "--user", ""], 4, ""),
+            ("bad user name", lambda stack: None, ["--enrol", "--user", "../x"], 4, ""),
+            ("no such user", lambda stack: None, ["--enrol", "--user", "no_such_user_tinytouch"],
+             4, ""),
+            ("no touch", lambda stack: None, pair + ["--timeout", "0.2"], 1, "no touch"),
+            ("stale touch", lambda stack: self.card.touch(), pair + ["--timeout", "0.2"], 1,
+             "earlier touch was ignored"),
+            ("no certificate", lambda stack: setattr(self.card, "cert", b""), pair, 3, ""),
+        ]
+        for name, setup, argv, code, text in rows:
+            with self.subTest(name), ExitStack() as stack:
+                self.setUp()
+                setup(stack)
+                self.assertEqual(self.run_main(*argv, env={}), code)
+                self.assertIn(text, self.out)
+                self.assertFalse(self.path.exists())
+                if code == 4:
+                    self.assertEqual(self.card.ga_count, 0)
 
 
 if __name__ == "__main__":

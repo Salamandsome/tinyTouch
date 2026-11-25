@@ -50,12 +50,6 @@ class PamTextTest(unittest.TestCase):
                 for lines in pam_files(directory).values() for line in lines}
         self.assertEqual(shown, kept)
 
-    def test_readme_applies_each_file(self):
-        for name in pam_files():
-            with self.subTest(service=name):
-                self.assertIn(f"linux/pam/{name}", README)
-        self.assertIn("linux/pam.d/", README)
-
     def test_each_pam_edit_is_guarded(self):
         # Run from the wrong directory, twice, or with a missed anchor, no edit may go through.
         edits = [line for line in code_lines(README)
@@ -68,6 +62,14 @@ class PamTextTest(unittest.TestCase):
                 self.assertIn(f"test -r linux/pam/{name};", line)
                 self.assertRegex(line, rf"grep -q {re.escape(tp.INSTALLED.name)} "
                                        rf"(/etc/pam.d/{name} \|\||\"\$t\";)")
+
+    def temporary_root(self) -> Path:
+        """Stand-ins for /etc/pam.d (etc) and /usr/lib/pam.d (usr)."""
+        root = Path(tempfile.mkdtemp(prefix="tinytouch-readme-"))
+        self.addCleanup(shutil.rmtree, root)
+        (root / "etc").mkdir()
+        (root / "usr").mkdir()
+        return root
 
     def run_edit(self, name: str, cwd: Path, root: Path) -> int:
         """The README's command for `name`, with /etc/pam.d and /usr/lib/pam.d under `root`
@@ -89,10 +91,7 @@ class PamTextTest(unittest.TestCase):
         installed = {"sudo": "etc", "polkit-1": "usr", "kde-fingerprint": "usr"}
         for name, text in stock.items():
             with self.subTest(service=name):
-                root = Path(tempfile.mkdtemp(prefix="tinytouch-readme-"))
-                self.addCleanup(shutil.rmtree, root)
-                (root / "etc").mkdir()
-                (root / "usr").mkdir()
+                root = self.temporary_root()
                 (root / installed[name] / name).write_text(text)
                 target = root / "etc" / name
                 ours = (PAM_DIR / name).read_text()
@@ -110,10 +109,7 @@ class PamTextTest(unittest.TestCase):
                 self.run_edit(name, LINUX.parent, root)  # again: nothing changes
                 self.assertEqual(target.read_text(), edited)
         with self.subTest("missed anchor"):
-            root = Path(tempfile.mkdtemp(prefix="tinytouch-readme-"))
-            self.addCleanup(shutil.rmtree, root)
-            (root / "etc").mkdir()
-            (root / "usr").mkdir()
+            root = self.temporary_root()
             (root / "usr" / "kde-fingerprint").write_text("#%PAM-1.0\nauth required pam_env.so\n")
             self.assertNotEqual(self.run_edit("kde-fingerprint", LINUX.parent, root), 0)
             self.assertFalse((root / "etc" / "kde-fingerprint").exists())
@@ -141,7 +137,6 @@ class PathTest(unittest.TestCase):
         self.assertEqual(tt.VERIFIER, str(tp.INSTALLED))
 
     def test_readme_names_the_installed_verifier(self):
-        self.assertIn(str(tp.INSTALLED), README)
         absolute = r"(?<![\w/.>-])/[\w/.-]*/"  # not "<backup folder>/..."
         for path in re.findall(absolute + re.escape(tp.INSTALLED.name) + r"\b", README):
             self.assertEqual(path, str(tp.INSTALLED))
@@ -149,33 +144,28 @@ class PathTest(unittest.TestCase):
             self.assertTrue(path.startswith(str(tp.INSTALLED.parent)), path)
 
     def test_readme_names_the_key_and_backup_folders(self):
-        self.assertIn(f"{tp.KEY_DIR}/", README)
         self.assertNotIn("date -u", README)  # backup folders come from the verifier alone
-        self.assertIn(f"`{tp.BACKUP_ROOT}/<UTC time>/`", README)
         for path in re.findall(r"/var/lib/tinytouch\b[\w/.-]*", README):
             self.assertIn(path.rstrip("/"), (str(tp.BACKUP_ROOT), str(tp.BACKUP_ROOT.parent)))
 
 
 class TextTest(unittest.TestCase):
-    def test_prompts_are_quoted_verbatim(self):
-        for text in (tp.PROMPT_ENTER.format(label=tp.service_label("sudo")), tp.PROMPT_WAIT,
-                     tp.STALE, tp.NO_TOUCH, tp.NOT_AVAILABLE):
-            with self.subTest(text=text):
-                self.assertTrue(f"`{text}`" in README, text)
+    def test_readme_quotes_the_code(self):
+        prompts = (tp.PROMPT_ENTER.format(label=tp.service_label("sudo")), tp.PROMPT_WAIT,
+                   tp.STALE, tp.NO_TOUCH, tp.NOT_AVAILABLE)
+        quotes = [f"`{text}`" for text in prompts] + [
+            f"After {tp.BAD_CAP} signatures", f"within {tp.READER_WAIT:g} seconds",
+            f"the touch wait is {tp.DEFAULT_TIMEOUT:g} seconds", f"journalctl -t {tp.IDENT}",
+            f"`SYSLOG_IDENTIFIER={tp.IDENT}`", str(tp.INSTALLED), f"{tp.KEY_DIR}/",
+            f"`{tp.BACKUP_ROOT}/<UTC time>/`", "linux/pam.d/"]
+        quotes += [f"linux/pam/{name}" for name in pam_files()]  # each file is applied
+        for quote in quotes:
+            with self.subTest(quote=quote):
+                self.assertIn(quote, README)
 
     def test_watchdog_margin_is_named_once(self):
         found = re.findall(r"(\d+) seconds after its wait ends", README)
         self.assertEqual(found, [str(tp.WATCHDOG_MARGIN)])
-
-    def test_named_constants_are_quoted_with_their_values(self):
-        for text in (f"After {tp.BAD_CAP} signatures", f"within {tp.READER_WAIT:g} seconds",
-                     f"the touch wait is {tp.DEFAULT_TIMEOUT:g} seconds"):
-            with self.subTest(text=text):
-                self.assertIn(text, README)
-
-    def test_journal_identifier(self):
-        self.assertIn(f"journalctl -t {tp.IDENT}", README)
-        self.assertIn(f"`SYSLOG_IDENTIFIER={tp.IDENT}`", README)
 
     def test_readme_lists_exactly_the_message_ids(self):
         rows = dict(re.findall(r"^\| (\w+) \| `([0-9a-f]{32})` \|", README, re.M))

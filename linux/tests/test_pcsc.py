@@ -16,14 +16,23 @@ mdb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mdb)
 
 
+def load(path: Path) -> dict:
+    with open(path, "rb") as handle:
+        return plistlib.load(handle)
+
+
+def dump(path: Path, plist: dict) -> None:
+    with open(path, "wb") as handle:
+        plistlib.dump(plist, handle)
+
+
 def fake_system_bundle(root: Path) -> Path:
     bundle = root / "ifd-ccid.bundle"
     (bundle / "Contents" / "Linux").mkdir(parents=True)
     (bundle / "Contents" / "Linux" / "libccid.so").write_bytes(b"\x7fELF")
     plist = {"CFBundleExecutable": "libccid.so", "ifdVendorID": ["0x1050"],
              "ifdProductID": ["0x0407"], "ifdFriendlyName": ["Yubikey"], "ifdLogLevel": "0x0003"}
-    with open(bundle / "Contents" / "Info.plist", "wb") as handle:
-        plistlib.dump(plist, handle)
+    dump(bundle / "Contents" / "Info.plist", plist)
     return bundle
 
 
@@ -34,8 +43,7 @@ class BundleTest(unittest.TestCase):
             target = Path(tmp) / "out"
             for _ in range(2):  # idempotent
                 bundle = mdb.make_bundle(target, system)
-            with open(bundle / "Contents" / "Info.plist", "rb") as handle:
-                plist = plistlib.load(handle)
+            plist = load(bundle / "Contents" / "Info.plist")
             self.assertEqual(plist["ifdVendorID"], ["0x1050", "0x303A"])
             self.assertEqual(plist["ifdProductID"], ["0x0407", "0x4001"])
             self.assertEqual(plist["ifdFriendlyName"], ["Yubikey", "tinyTouch"])
@@ -48,20 +56,18 @@ class BundleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             system = fake_system_bundle(Path(tmp) / "sys")
             plist_path = system / "Contents" / "Info.plist"
-            with open(plist_path, "rb") as handle:
-                plist = plistlib.load(handle)
+            plist = load(plist_path)
             for key, value in (("ifdVendorID", "0x303A"), ("ifdProductID", "0x4001"),
                                ("ifdFriendlyName", "tinyTouch")):
                 plist[key].append(value)
-            with open(plist_path, "wb") as handle:
-                plistlib.dump(plist, handle)
+            dump(plist_path, plist)
             target = Path(tmp) / "out"
             link = target / "ifd-ccid.bundle" / "Contents" / "Linux" / "libccid.so"
             link.parent.mkdir(parents=True)
             link.write_bytes(b"stale copy")  # a regular file, not a symlink
             bundle = mdb.make_bundle(target, system)
-            with open(bundle / "Contents" / "Info.plist", "rb") as handle:
-                self.assertEqual(plistlib.load(handle)["ifdVendorID"], ["0x1050", "0x303A"])
+            self.assertEqual(load(bundle / "Contents" / "Info.plist")["ifdVendorID"],
+                             ["0x1050", "0x303A"])
             self.assertTrue(link.is_symlink())
 
     def test_main_reports_errors_and_sets_a_permissive_umask(self):
@@ -87,11 +93,9 @@ class BundleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             system = fake_system_bundle(Path(tmp) / "sys")
             plist_path = system / "Contents" / "Info.plist"
-            with open(plist_path, "rb") as handle:
-                plist = plistlib.load(handle)
+            plist = load(plist_path)
             plist["ifdProductID"].append("0x0001")
-            with open(plist_path, "wb") as handle:
-                plistlib.dump(plist, handle)
+            dump(plist_path, plist)
             with self.assertRaisesRegex(ValueError, "lengths"):
                 mdb.make_bundle(Path(tmp) / "out", system)
             self.assertFalse((Path(tmp) / "out").exists())

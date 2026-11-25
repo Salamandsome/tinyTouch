@@ -6,12 +6,35 @@ fingerprint.c fingerprint_enroll_finger; OTA follows firmware_update.c.
 
 import _thread
 import base64
+import fcntl
 import hashlib
 import os
 import select
+import sys
+import termios
 import threading
 import time
 from types import SimpleNamespace
+
+
+class ModemLines:
+    """Records modem-line ioctls, which a pseudo-terminal rejects as the real ones would not."""
+
+    def __init__(self):
+        self.calls = []
+        self.requests = []  # every ioctl, as (fd, request)
+        self.real = fcntl.ioctl
+
+    def __call__(self, fd, request, *args):
+        self.requests.append((fd, request))
+        if request in (termios.TIOCMBIS, termios.TIOCMBIC):
+            self.calls.append((request, int.from_bytes(args[0], sys.byteorder)))
+            raise OSError(25, "Inappropriate ioctl for device")
+        return self.real(fd, request, *args)
+
+    def dropped_dtr(self):
+        return (termios.TIOCMBIC, termios.TIOCM_DTR) in self.calls
+
 
 SETTINGS = {"TYPE_DELAY": "typing_delay_ms", "SUBMIT_ENTER": "submit_enter",
             "COOLDOWN": "touch_cooldown_ms", "LED_IDLE_COLOR": "led_idle_color",
@@ -34,10 +57,11 @@ def new_state(**changes):
         # Enrollment: stop after this many views and wait (None: run to the end); with
         # interrupt, raise KeyboardInterrupt in the main thread as Ctrl-C would.
         enroll_stall_after=None, enroll_interrupt=False,
-        create="ok",  # ok | slow (1 s) | lost (keys made, leaves without replying) | fail
+        create="ok",  # ok | slow (0.5 s) | lost (keys made, leaves without replying) | fail
         # Writes that report success without taking effect, for the read-back checks.
         enroll_views=4, delete_ignored=False, set_ignored=False,
         staged_reply="OK OTA STAGED power_cycle=required", uploaded=bytearray(), ota_token=None,
+        fail_write_at=None,  # the OTA WRITE offset answered with an error
         silent=set())  # commands that never get a reply
     for key, value in changes.items():
         setattr(state, key, value)
@@ -126,6 +150,7 @@ class FakeDevice(threading.Thread):
         if line in s.silent:
             return
         if line == "STATUS":
+            self.reply("LOG ms=1 event=noise value=0")  # a log line may come first
             self.reply(self.status_line())
         elif line == "LOGS":
             self.reply("LOG ms=1200 event=touch_detected value=1")
@@ -193,7 +218,7 @@ class FakeDevice(threading.Thread):
         if s.piv == "ready" or s.create == "fail":
             self.reply("ERR PIV CREATE")
             return
-        time.sleep(1.0 if s.create == "slow" else 0.1)
+        time.sleep(0.5 if s.create == "slow" else 0.1)
         s.piv = "ready"
         if s.create in ("ok", "slow"):
             self.reply("OK PIV CREATE")
@@ -211,7 +236,8 @@ class FakeDevice(threading.Thread):
             s.ota_token, s.ota_expected = words[1], (int(words[2]), words[3])
             s.uploaded.clear()
             self.reply("OK OTA BEGIN next=0")
-        elif words[0] == "WRITE" and words[1] == s.ota_token and int(words[2]) == len(s.uploaded):
+        elif (words[0] == "WRITE" and words[1] == s.ota_token and int(words[2]) == len(s.uploaded)
+              and int(words[2]) != s.fail_write_at):
             s.uploaded += base64.b64decode(words[3])
             self.reply(f"OK OTA WRITE next={len(s.uploaded)}")
         elif words[0] == "COMMIT" and words[1] == s.ota_token:

@@ -14,8 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tinytouch as tt  # noqa: E402
 import tinytouch_serial as ts  # noqa: E402
-from fake_device import FakeDevice, new_state  # noqa: E402
-from test_serial import ModemLines  # noqa: E402
+from fake_device import FakeDevice, ModemLines, new_state  # noqa: E402
 
 ONE = {1: 4}
 TWO = {1: 4, 2: 4}
@@ -47,6 +46,16 @@ class CliTest(unittest.TestCase):
 
     def sent(self, prefix):
         return [c for c in self.state.commands if c.startswith(prefix)]
+
+    def assert_refused(self, *rows):
+        """Each (argv, state, answers, text shown): refused before AUTH, the device unchanged."""
+        for argv, state, answers, text in rows:
+            with self.subTest(argv=argv, text=text):
+                before = (dict(state.fingers), state.piv)
+                self.assertEqual(self.run_cli(*argv, state=state, answers=answers), 1)
+                self.assertIn(text, self.err)
+                self.assertEqual(self.sent("AUTH"), [])
+                self.assertEqual((self.state.fingers, self.state.piv), before)
 
 
 class ParserTest(CliTest):
@@ -140,50 +149,16 @@ class EnrollTest(CliTest):
                      "again", "Finger 2 is enrolled"):
             self.assertIn(text, self.out)
 
-    def test_sensor_not_ready_is_refused(self):
-        self.assertEqual(self.run_cli("enroll", state=new_state(sensor="offline")), 1)
-        self.assertIn("sensor is unavailable", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
-
-    def test_finger_without_room_is_refused(self):
-        state = new_state(capacity=20)
-        self.assertEqual(self.run_cli("enroll", "--finger", "5", state=state), 1)
-        self.assertIn("no room for finger 5", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
-        state = new_state(capacity=20, fingers={n: 4 for n in range(1, 5)})
-        self.assertEqual(self.run_cli("enroll", state=state), 1)
-        self.assertIn("no free finger slot", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
-
     def test_incomplete_result_is_an_error(self):
         state = new_state(fingers=dict(ONE), enroll_views=3)
         self.assertEqual(self.run_cli("enroll", state=state), 1)
         self.assertIn("does not report all 4 views", self.err)
         self.assertNotIn("is enrolled", self.out)
 
-    def test_partial_or_pending_other_finger_does_not_count(self):
-        for state in (new_state(fingers={1: 4, 2: 3}), new_state(fingers=dict(TWO), pending=2)):
-            self.assertEqual(self.run_cli("enroll", "--finger", "1", "--replace", state=state,
-                                          answers=["replace"]), 1)
-            self.assertIn("only enrolled finger", self.err)
-            self.assertEqual(self.sent("AUTH"), [])
-
     def test_zero_fingers_says_auth_is_free(self):
         self.assertEqual(self.run_cli("enroll"), 0)
         self.assertIn("no touch", self.out)
         self.assertEqual(self.state.fingers, ONE)
-
-    def test_occupied_finger_needs_replace(self):
-        self.assertEqual(self.run_cli("enroll", "--finger", "1", state=new_state(fingers=ONE)), 1)
-        self.assertIn("--replace", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
-
-    def test_replace_declined(self):
-        state = new_state(fingers=dict(TWO))
-        self.assertEqual(self.run_cli("enroll", "--finger", "1", "--replace", state=state,
-                                      answers=["no"]), 1)
-        self.assertEqual(self.sent("AUTH"), [])
-        self.assertEqual(self.state.fingers, TWO)
 
     def test_replace_confirmed(self):
         state = new_state(fingers=dict(TWO))
@@ -191,12 +166,21 @@ class EnrollTest(CliTest):
                                       answers=["replace"]), 0)
         self.assertEqual(self.sent("FINGER ENROLL"), ["FINGER ENROLL_GROUP 1 REPLACE"])
 
-    def test_replacing_the_only_finger_needs_force(self):
+    def test_refusals(self):
+        replace = ("enroll", "--finger", "1", "--replace")
+        self.assert_refused(
+            (("enroll",), new_state(sensor="offline"), (), "sensor is unavailable"),
+            (("enroll", "--finger", "5"), new_state(capacity=20), (), "no room for finger 5"),
+            (("enroll",), new_state(capacity=20, fingers={n: 4 for n in range(1, 5)}), (),
+             "no free finger slot"),
+            (replace, new_state(fingers={1: 4, 2: 3}), ["replace"], "only enrolled finger"),
+            (replace, new_state(fingers=dict(TWO), pending=2), ["replace"], "only enrolled finger"),
+            (replace, new_state(fingers=dict(ONE)), ["replace"], "--force"),
+            (("enroll", "--finger", "1"), new_state(fingers=dict(ONE)), (), "--replace"),
+            (replace, new_state(fingers=dict(TWO)), ["no"], ""))
+
+    def test_replacing_the_only_finger_with_force(self):
         state = new_state(fingers=dict(ONE))
-        self.assertEqual(self.run_cli("enroll", "--finger", "1", "--replace", state=state,
-                                      answers=["replace"]), 1)
-        self.assertIn("--force", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
         self.assertEqual(self.run_cli("enroll", "--finger", "1", "--replace", "--force",
                                       state=state, answers=["replace"]), 0)
         self.assertEqual(self.sent("FINGER ENROLL"), ["FINGER ENROLL_GROUP 1 REPLACE"])
@@ -230,27 +214,21 @@ class DeleteTest(CliTest):
         self.assertEqual(self.state.fingers, ONE)
         self.assertEqual(self.sent("FINGER DELETE"), ["FINGER DELETE_GROUP 2"])
 
-    def test_delete_declined(self):
-        self.assertEqual(self.run_cli("delete", "2", state=new_state(fingers=dict(TWO)),
-                                      answers=["y"]), 1)
-        self.assertEqual(self.state.fingers, TWO)
-        self.assertEqual(self.sent("AUTH"), [])
+    def test_refusals(self):
+        self.assert_refused(
+            (("delete", "2"), new_state(fingers=dict(TWO)), ["y"], ""),
+            (("delete", "1"), new_state(fingers=dict(ONE)), ["delete"], "--force"),
+            (("delete", "1"), new_state(fingers={1: 4, 2: 3}), ["delete"], "last enrolled finger"),
+            (("delete", "1"), new_state(fingers=dict(TWO), pending=2), ["delete"],
+             "last enrolled finger"),
+            (("delete", "5"), new_state(fingers=dict(ONE)), (), ""))
 
-    def test_last_finger_needs_force(self):
+    def test_last_finger_with_force(self):
         state = new_state(fingers=dict(ONE))
-        self.assertEqual(self.run_cli("delete", "1", state=state, answers=["delete"]), 1)
-        self.assertIn("--force", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
         self.assertEqual(self.run_cli("delete", "1", "--force", state=state,
                                       answers=["delete"]), 0)
         self.assertEqual(self.state.fingers, {})
         self.assertIn("without a touch", self.out)
-
-    def test_partial_or_pending_other_finger_does_not_count(self):
-        for state in (new_state(fingers={1: 4, 2: 3}), new_state(fingers=dict(TWO), pending=2)):
-            self.assertEqual(self.run_cli("delete", "1", state=state, answers=["delete"]), 1)
-            self.assertIn("last enrolled finger", self.err)
-            self.assertEqual(self.sent("AUTH"), [])
 
     def test_finger_still_listed_is_an_error(self):
         state = new_state(fingers=dict(TWO), delete_ignored=True)
@@ -258,27 +236,16 @@ class DeleteTest(CliTest):
         self.assertIn("still listed", self.err)
         self.assertNotIn("was deleted", self.out)
 
-    def test_unknown_finger(self):
-        self.assertEqual(self.run_cli("delete", "5", state=new_state(fingers=dict(ONE))), 1)
-        self.assertEqual(self.sent("AUTH"), [])
-
 
 class PivCreateTest(CliTest):
-    def test_needs_an_enrolled_finger(self):
-        self.assertEqual(self.run_cli("piv-create", answers=["create"]), 1)
-        self.assertIn("enroll", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
-
-    def test_partial_finger_is_not_enough(self):
-        self.assertEqual(self.run_cli("piv-create", state=new_state(fingers={1: 3}),
-                                      answers=["create"]), 1)
-        self.assertEqual(self.sent("AUTH"), [])
-
-    def test_sensor_not_ready_is_refused(self):
-        state = new_state(fingers=dict(ONE), sensor="offline")
-        self.assertEqual(self.run_cli("piv-create", state=state, answers=["create"]), 1)
-        self.assertIn("sensor is unavailable", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
+    def test_refusals(self):
+        argv, yes = ("piv-create",), ["create"]
+        self.assert_refused(
+            (argv, new_state(), yes, "enroll"),
+            (argv, new_state(fingers={1: 3}), yes, ""),
+            (argv, new_state(fingers=dict(ONE), sensor="offline"), yes, "sensor is unavailable"),
+            (argv, new_state(fingers=dict(ONE), piv="ready"), yes, "factory reset"),
+            (argv, new_state(fingers=dict(ONE)), ["yes"], ""))
 
     def test_auth_without_touch_aborts(self):
         # The inventory showed a finger, yet AUTH reports none: never make keys then.
@@ -286,18 +253,6 @@ class PivCreateTest(CliTest):
         self.assertEqual(self.run_cli("piv-create", state=state, answers=["create"]), 1)
         self.assertIn("no enrolled finger after all", self.err)
         self.assertEqual(self.sent("PIV"), [])
-        self.assertEqual(self.state.piv, "unconfigured")
-
-    def test_refuses_existing_keys(self):
-        state = new_state(fingers=dict(ONE), piv="ready")
-        self.assertEqual(self.run_cli("piv-create", state=state, answers=["create"]), 1)
-        self.assertIn("factory reset", self.err)
-        self.assertEqual(self.sent("AUTH"), [])
-
-    def test_declined(self):
-        self.assertEqual(self.run_cli("piv-create", state=new_state(fingers=dict(ONE)),
-                                      answers=["yes"]), 1)
-        self.assertEqual(self.sent("AUTH"), [])
         self.assertEqual(self.state.piv, "unconfigured")
 
     def test_creates_and_follows_reenumeration(self):
