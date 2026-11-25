@@ -99,22 +99,13 @@ def confirm(word: str) -> None:
 
 
 def open_port(args: argparse.Namespace) -> Port:
-    nodes = find_ports()
-    if args.port:
-        # Commands written to some other serial device could do anything to it.
-        if os.path.realpath(args.port) not in nodes:
-            raise CliError(f"{args.port} is not an attached tinyTouch")
-        nodes = [os.path.realpath(args.port)]
-    if not nodes:
-        raise CliError("no tinyTouch found (plugged in, udev rule installed?)")
-    if len(nodes) > 1:
-        raise CliError(f"found {len(nodes)} tinyTouch units; choose one with --port")
+    node = ts.pick_port(args.port, find_ports())
     try:
-        return Port(nodes[0])
+        return Port(node)
     except OSError as exc:
         if exc.errno == errno.EBUSY:
-            raise CliError(f"{nodes[0]} is in use by another program") from None
-        raise CliError(f"cannot open {nodes[0]}: {exc.strerror}") from None
+            raise CliError(f"{node} is in use by another program") from None
+        raise CliError(f"cannot open {node}: {exc.strerror}") from None
 
 
 def device_status(port: Port, *, sensor: bool = False) -> dict[str, str]:
@@ -423,9 +414,7 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 def cmd_update(args: argparse.Namespace) -> int:
     import tinytouch_update  # needs python-cryptography, which no other command does
-    return tinytouch_update.main([args.version] + (["--check"] if args.check else [])
-                                 + (["--allow-downgrade"] if args.allow_downgrade else [])
-                                 + (["--port", args.port] if args.port else []))
+    return tinytouch_update.run(args)
 
 
 def cmd_pair(args: argparse.Namespace) -> int:

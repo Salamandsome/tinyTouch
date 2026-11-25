@@ -60,18 +60,6 @@ class ParserTest(CliTest):
         self.assertIn("no tinyTouch", self.err)
         self.assertNotIn("Traceback", self.err)
 
-    def test_port_must_be_a_tinytouch(self):
-        state = new_state()
-        device = FakeDevice(state)
-        other = FakeDevice(new_state())  # a serial device find_ports does not list
-        self.assertEqual(self.run_cli("--port", other.path, "status", state=state,
-                                      device=False), 1)
-        self.assertIn("not an attached tinyTouch", self.err)
-        self.assertEqual(other.state.commands, [])
-        self.assertEqual(self.run_cli("--port", device.path, "status", state=state,
-                                      device=False), 0)
-        self.assertEqual(state.commands, ["STATUS"])
-
     def test_other_protocol_is_refused(self):
         self.assertEqual(self.run_cli("fingers", state=new_state(protocol="5")), 1)
         self.assertIn("protocol 6", self.err)
@@ -381,12 +369,12 @@ class ConfigTest(CliTest):
 class UpdateTest(CliTest):
     def test_delegates(self):
         import tinytouch_update
-        with mock.patch.object(tinytouch_update, "main", return_value=0) as update:
+        with mock.patch.object(tinytouch_update, "run", return_value=0) as update:
             self.assertEqual(tt.main(["--port", "/dev/null", "update", "0.1.34", "--check"]), 0)
             self.assertEqual(tt.main(["update", "0.1.33", "--allow-downgrade"]), 0)
-        self.assertEqual(update.call_args_list,
-                         [mock.call(["0.1.34", "--check", "--port", "/dev/null"]),
-                          mock.call(["0.1.33", "--allow-downgrade"])])
+        self.assertEqual([(a.version, a.port, a.check, a.allow_downgrade)
+                          for (a,), _ in update.call_args_list],
+                         [("0.1.34", "/dev/null", True, False), ("0.1.33", None, False, True)])
 
 
 class PairTest(CliTest):

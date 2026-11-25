@@ -34,6 +34,15 @@ class ModemLines:
         return (termios.TIOCMBIC, termios.TIOCM_DTR) in self.calls
 
 
+class PickPortTest(unittest.TestCase):
+    def test_port_must_be_a_tinytouch(self):
+        device, other = FakeDevice(new_state()), FakeDevice(new_state())
+        with self.assertRaisesRegex(ts.DeviceError, "not an attached tinyTouch"):
+            ts.pick_port(other.path, [device.path])
+        self.assertEqual(ts.pick_port(device.path, [device.path]), device.path)
+        self.assertEqual(other.state.commands, [])
+
+
 class EventTest(unittest.TestCase):
     def test_events_go_to_the_callback(self):
         device = FakeDevice(new_state(fingers={1: 4}))

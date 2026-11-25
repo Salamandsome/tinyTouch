@@ -1,19 +1,16 @@
-#!/usr/bin/env python3
 """Update a tinyTouch to a stock upstream release through the device's own serial OTA.
 
 The device writes the image to its spare app slot, checks the SHA-256 and upstream's RSA signature
-at commit, and boots the new image on the next power cycle, falling back only if it fails before finishing startup.
-Before anything reaches the device this tool checks the image against the release manifest and
-verifies its signature block against upstream's pinned release key.
+at commit, and boots the new image on the next power cycle, falling back only if it fails before
+finishing startup. Before anything reaches the device this tool checks the image against the
+release manifest and verifies its signature block against upstream's pinned release key.
 """
 
 from __future__ import annotations
 
-import argparse
 import base64
 import hashlib
 import json
-import os
 import re
 import secrets
 import struct
@@ -25,7 +22,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
 
-from tinytouch_serial import DeviceError, Port, find_ports, fields
+from tinytouch_serial import DeviceError, Port, fields, find_ports, pick_port
 
 RELEASES = "https://github.com/ZimengXiong/tinyTouch/releases/download"
 # SHA-256 of the SubjectPublicKeyInfo of upstream's app-signing key (RSA-3072), read from the
@@ -146,29 +143,14 @@ def is_downgrade(device: str | None, version: str) -> bool:
     return tuple(map(int, match.groups())) > tuple(map(int, version.split(".")))
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("version", help="stock upstream release to install, e.g. 0.1.34")
-    parser.add_argument("--port", help="serial node (default: the one attached tinyTouch)")
-    parser.add_argument("--check", action="store_true",
-                        help="download and verify, read the device's status, write nothing")
-    parser.add_argument("--allow-downgrade", action="store_true",
-                        help="install a release older than the device's firmware")
-    args = parser.parse_args(argv)
+def run(args) -> int:
+    """`tinytouch.py update`: args.version, args.port, args.check, args.allow_downgrade."""
     try:
         image, _ = fetch_release(args.version)
         check_image(image)
         print(f"Image v{args.version}: {len(image)} bytes, sha256 "
               f"{hashlib.sha256(image).hexdigest()}, signed with upstream's release key.")
-        ports = find_ports()
-        if args.port:
-            # The upload must not go to some other serial device.
-            if os.path.realpath(args.port) not in ports:
-                raise UpdateError(f"{args.port} is not an attached tinyTouch")
-            ports = [os.path.realpath(args.port)]
-        if len(ports) != 1:
-            raise UpdateError(f"expected one tinyTouch, found {len(ports)}")
-        with Port(ports[0]) as port:
+        with Port(pick_port(args.port, find_ports())) as port:
             status = port.status()
             print("Device: " + " ".join(f"{k}={status.get(k)}" for k in
                                         ("protocol", "firmware", "mode", "fingerprints", "ota")))
@@ -189,7 +171,3 @@ def main(argv: list[str] | None = None) -> int:
     except (UpdateError, DeviceError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

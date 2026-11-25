@@ -59,6 +59,20 @@ def find_ports(sys_root: Path = Path("/sys")) -> list[str]:
     return ports
 
 
+def pick_port(path: str | None, nodes: list[str]) -> str:
+    """The one attached tinyTouch among `nodes`, or `path` if it is one of them: commands
+    written to some other serial device could do anything to it."""
+    if path:
+        if os.path.realpath(path) not in nodes:
+            raise DeviceError(f"{path} is not an attached tinyTouch")
+        return os.path.realpath(path)
+    if not nodes:
+        raise DeviceError("no tinyTouch found (plugged in, udev rule installed?)")
+    if len(nodes) > 1:
+        raise DeviceError(f"found {len(nodes)} tinyTouch units; choose one with --port")
+    return nodes[0]
+
+
 def is_terminal(command: str, line: str) -> bool:
     """Whether `line` ends the device's reply to `command` (as upstream macos/cli.py)."""
     words = command.split()

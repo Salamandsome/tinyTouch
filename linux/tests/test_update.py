@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fake_device  # noqa: E402
+import tinytouch as tt  # noqa: E402
 import tinytouch_serial as ts  # noqa: E402
 import tinytouch_update as tu  # noqa: E402
 from test_serial import ModemLines  # noqa: E402
@@ -222,7 +223,7 @@ class StageTest(unittest.TestCase):
 
 
 class MainTest(unittest.TestCase):
-    """tinytouch_update.main end to end: a fake download, the fake 0.1.34 console."""
+    """`tinytouch.py update` end to end: a fake download, the fake 0.1.34 console."""
 
     @classmethod
     def setUpClass(cls):
@@ -230,7 +231,7 @@ class MainTest(unittest.TestCase):
         cls.image = signed_image(cls.key)
 
     def run_main(self, *argv, state=None, pinned=None):
-        """Run main(argv) with the release served locally and `pinned` (default: the test key)
+        """Run `update *argv` with the release served locally and `pinned` (default: the test key)
         as the release key; the device is a fake on a pseudo-terminal."""
         state = state or fake_device.new_state()
         if not state.paths:
@@ -248,7 +249,7 @@ class MainTest(unittest.TestCase):
                 mock.patch.object(tu, "find_ports", lambda: list(state.paths)), \
                 mock.patch.object(ts.fcntl, "ioctl", ModemLines()), \
                 redirect_stdout(out), redirect_stderr(err):
-            code = tu.main(list(argv))
+            code = tt.main(["update", *argv])
         self.state, self.out, self.err = state, out.getvalue(), err.getvalue()
         return code
 
@@ -310,15 +311,6 @@ class MainTest(unittest.TestCase):
         state = fake_device.new_state(firmware="development")
         self.assertEqual(self.run_main("0.1.35", "--check", state=state), 1)
         self.assertIn("--allow-downgrade", self.err)
-
-    def test_port_must_be_a_tinytouch(self):
-        state = fake_device.new_state()
-        device = fake_device.FakeDevice(state)
-        other = fake_device.FakeDevice(fake_device.new_state())  # not listed by find_ports
-        self.assertEqual(self.run_main("0.1.35", "--port", other.path, state=state), 1)
-        self.assertIn("not an attached tinyTouch", self.err)
-        self.assertEqual(other.state.commands, [])
-        self.assertEqual(self.run_main("0.1.35", "--check", "--port", device.path, state=state), 0)
 
 
 if __name__ == "__main__":
