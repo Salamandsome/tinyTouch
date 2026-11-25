@@ -3,15 +3,9 @@
 
 `pam_exec ... stdout seteuid` runs this once per authentication. It asks the tinyTouch's PIV card
 to sign a fresh challenge with its 9A key, which the firmware allows only for a few seconds after
-an enrolled finger touches the sensor, checks the signature against the public key enrolled for
-the user, and checks that the card's window was a touch's (see await_touch). Exit 0 means
-verified; any other exit sends PAM on to the password.
-
-    tinytouch-verify [--timeout S]          from PAM: wait for a touch (S s; 0: until PAM goes away)
-    tinytouch-verify --enrol --user NAME    as root: pair the attached tinyTouch with NAME
-    tinytouch-verify --back-up FILE...      as root: save copies in a new backup folder
-
-Installed root-owned as INSTALLED (below); see linux/README.md.
+an enrolled finger touches the sensor, checks the signature against the user's enrolled key, and
+checks that the window was a touch's (challenge). Exit 0 means verified; any other exit sends PAM
+on to the password. Installed root-owned as INSTALLED (below); see linux/README.md.
 """
 
 import os
@@ -35,12 +29,11 @@ def resident_argv(argv: list[str]) -> bool:
 
 
 def isolate(argv: list[str] | None = None) -> dict:
-    """The first thing the program does. With `stdout`, pam_exec joins stderr to the pipe it
-    shows the user, so fd 2 goes to /dev/null before anything can write a traceback there. The
-    environment is emptied before any library reads it (libpcsclite honours PCSCLITE_CSOCK_NAME,
-    OpenSSL OPENSSL_CONF); the PAM_* values come back for the verifier's own use. A listener
-    (--timeout 0) stops being dumpable here, before the imports that take most of its start-up;
-    guard() sets it again once the arguments are parsed."""
+    """The first thing the program does. pam_exec's `stdout` joins stderr to the pipe it shows
+    the user, so fd 2 goes to /dev/null before a traceback can reach it. The environment is
+    emptied before any library reads it (libpcsclite honours PCSCLITE_CSOCK_NAME, OpenSSL
+    OPENSSL_CONF) and returned for the PAM_* values. A listener stops being dumpable here, before
+    the slow imports; guard() sets it again once the arguments are parsed."""
     if resident_argv(sys.argv[1:] if argv is None else argv):
         import ctypes
         ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
@@ -90,7 +83,7 @@ OK, PASSWORD, ABSENT, NO_KEY, CONFIG, BAD_SIGNATURE, INTERNAL = 0, 1, 2, 3, 4, 5
 RESULTS = {OK: "ok", PASSWORD: "password", ABSENT: "absent", NO_KEY: "no_key",
            CONFIG: "config", BAD_SIGNATURE: "bad_signature", INTERNAL: "internal"}
 
-# The installed copy, the only one root runs (step 6 moves it); its name is the log identifier.
+# The installed copy, the only one root runs; its name is the log identifier.
 INSTALLED = Path("/usr/local/lib/tinytouch/tinytouch-verify")
 IDENT = INSTALLED.name
 
@@ -110,8 +103,7 @@ TRUSTED_UID = 0
 POLL = 0.25  # seconds between challenges: about four a second within the firmware's 10 s window
 READER_POLL = 0.25  # seconds between looks for the reader while pcscd brings it up
 READER_WAIT = 2.0  # pcscd runs --auto-exit, so it often starts cold for this call
-DEFAULT_TIMEOUT = 10.0  # seconds: the touch wait, set only here (sudo's and polkit's lines give no
-#                         --timeout; a test keeps it so)
+DEFAULT_TIMEOUT = 10.0  # seconds; the PAM lines give no --timeout (a test keeps it so)
 WATCHDOG_MARGIN = 5  # seconds the watchdog allows past the wait before it kills the verifier
 ENROL_TIMEOUT = 30.0
 # --timeout 0, resident: listening until PAM goes away (the lock screen).
@@ -152,7 +144,6 @@ PAIR_PROMPT = "Touch tinyTouch to pair it with {user}."
 STALE = "An earlier touch was ignored."  # put before the prompt, on its line
 NO_TOUCH = "Touch timed out. Enter password."
 NOT_AVAILABLE = "Touch failed. Enter password."
-LABELS = {"sudo": "sudo"}  # PAM service: what a touch approves, where the prompt names it
 
 
 class ConfigError(Exception):
@@ -160,9 +151,8 @@ class ConfigError(Exception):
 
 
 class ParentGone(BaseException):
-    """PAM's process went away (Ctrl-C reaches sudo but not this setsid'd child). Not an
-    Exception, so no handler meant for errors (a broken journal, a failed faillock check) can
-    swallow it and keep a verifier PAM no longer waits for."""
+    """PAM's process went away. Not an Exception, so no error handler can swallow it and keep
+    a verifier PAM no longer waits for."""
 
 
 class Retry(Exception):
@@ -170,8 +160,7 @@ class Retry(Exception):
 
 
 class Gone(Exception):
-    """pcscd or the card went away: for a card handle, the card was removed, reset or does not
-    answer, or the reader is unknown."""
+    """pcscd, the reader or the card went away or does not answer."""
 
 
 class ContextLost(Gone):
@@ -214,8 +203,7 @@ def write_log(priority: int, line: str) -> None:
 
 
 def clean(value: object) -> str:
-    """A PAM-supplied value made safe for one key=value log line: no control characters, no
-    separators, 64 characters at most."""
+    """A PAM-supplied value made safe for one key=value log line, 64 characters at most."""
     text = "".join(c for c in str(value) if c.isprintable())
     return text.replace(" ", "_").replace("=", "_")[:64]
 
@@ -229,11 +217,8 @@ def journal_fields(kind: str, priority: int, text: str, values: dict[str, str]) 
 
 def log(kind: str, priority: int, **fields: object) -> None:
     """One event; a broken journal or logger never changes the result."""
-    try:
-        values = {key: clean(value) for key, value in fields.items()}
-        text = " ".join(f"{key}={value}" for key, value in values.items())
-    except Exception:
-        return
+    values = {key: clean(value) for key, value in fields.items()}
+    text = " ".join(f"{key}={value}" for key, value in values.items())
     try:
         if load_systemd().journal_sendv(journal_fields(kind, priority, text, values)) >= 0:
             return
@@ -252,13 +237,12 @@ def on_term(signum, frame) -> None:
 
 
 def guard(timeout: float, resident: bool = False) -> None:
-    """Make sure the verifier can never hold PAM up. Signal dispositions and masks survive
-    exec, so SIGALRM is reset and unblocked before the kernel-enforced `alarm`, which kills a
-    verifier stuck inside the smart-card library (resident: the HEARTBEAT, which the listener
-    re-arms on every loop). PAM's death delivers SIGTERM, which unwinds through the `finally`
-    blocks (so the tty's echo comes back); an orphan would otherwise take the user's next
-    touch. A resident listener first stops being dumpable, as kscreenlocker's worker does, so
-    no other process of the user can attach to it and force a result."""
+    """Make sure the verifier can never hold PAM up. Dispositions and masks survive exec, so
+    SIGALRM is reset and unblocked before the `alarm` that kills a verifier stuck in the
+    smart-card library (resident: the HEARTBEAT, re-armed every loop). PAM's death sends SIGTERM,
+    which unwinds through the `finally` blocks (the tty's echo comes back); an orphan would take
+    the user's next touch. A listener is not dumpable, as kscreenlocker's worker, so no other
+    process of the user can attach to it and force a result."""
     libc = ctypes.CDLL(None, use_errno=True)
     if resident:
         libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
@@ -288,8 +272,7 @@ def pam_user(env: dict) -> pwd.struct_passwd | None:
 
 
 class Systemd:
-    """The documented libsystemd calls the verifier makes, through ctypes (no callbacks, so
-    nothing needs writable and executable memory)."""
+    """libsystemd through ctypes (no callbacks, so no writable and executable memory)."""
 
     def __init__(self):
         lib = ctypes.CDLL("libsystemd.so.0")
@@ -354,8 +337,7 @@ PAM_SUCCESS, PAM_AUTH_ERR, PAM_SILENT = 0, 7, 0x8000
 
 
 class Pam:
-    """libpam through ctypes, for an authentication that needs no conversation: the
-    conversation function is NULL (libpam refuses any module that asks), so no callback."""
+    """libpam through ctypes, with a NULL conversation (libpam refuses any module that asks)."""
 
     def __init__(self):
         lib = ctypes.CDLL("libpam.so.0")
@@ -393,10 +375,9 @@ def load_pam() -> Pam:
 
 
 def faillock_gate(user: str):
-    """The listener's gate: whether faillock has locked `user` out after too many wrong
-    passwords, asked at each verified touch, since the lock screen's PAM line stands before the
-    vendor's preauth. The service file holds faillock's preauth alone, so faillock.conf decides;
-    an unreadable tally reads as not locked, as for the vendor's line."""
+    """The listener's gate, asked at each verified touch: whether faillock has locked `user`
+    out, since the lock screen's PAM line stands before the vendor's preauth. The service holds
+    faillock's preauth alone, so faillock.conf decides."""
     def gate() -> str | None:
         try:
             rc = load_pam().authenticate(FAILLOCK_SERVICE, user, PAM_CONFDIR, PAM_SILENT)
@@ -409,11 +390,10 @@ def faillock_gate(user: str):
 
 
 def locality() -> str:
-    """"local", "remote" or "remote_error": whether this runs in a remote (SSH) login session,
-    which pam_fprintd refuses too, as a touch at the desk must not approve someone else's
-    request. Outside any login session counts as local (polkit's helper and the lock screen
-    run there, and so do tmux panes and `systemd-run --user`, which makes the check
-    best-effort); an error counts as remote."""
+    """"local", "remote" or "remote_error": a touch at the desk must not approve a remote
+    (SSH) session's request, as for pam_fprintd. Outside any session counts as local (polkit's
+    helper and the lock screen run there, but so do tmux panes: best-effort); an error as
+    remote."""
     try:
         sd = load_systemd()
         rc, session = sd.pid_get_session(0)
@@ -428,9 +408,8 @@ def locality() -> str:
 
 
 def open_tty(path: str, user: pwd.struct_passwd) -> int | None:
-    """The user's terminal, for Enter-to-skip. pam_exec runs the verifier under setsid(), so
-    there is no controlling tty; PAM_TTY is opened by path, and only a real terminal the user
-    owns is accepted."""
+    """The user's terminal, for Enter-to-skip: pam_exec's setsid() leaves no controlling tty,
+    so PAM_TTY is opened by path, and only a real terminal the user owns is accepted."""
     if not re.fullmatch(re.escape(DEV) + r"/(pts/[0-9]+|tty[0-9]+)", path):
         return None
     try:
@@ -472,10 +451,9 @@ def echo_off(fd: int | None):
 # The key store: /etc/tinytouch/keys/<user>.pem, root-owned all the way down.
 
 def open_trusted(path: Path, allowed_mode: int) -> int | None:
-    """A descriptor for `path` (the caller closes it) if it and every directory above it (from
-    TRUSTED_ROOT) are owned by TRUSTED_UID, not symlinks and not group- or world-writable, and
-    the file is regular with no mode bit beyond `allowed_mode`; None if it does not exist.
-    Unsafe raises ConfigError."""
+    """A descriptor for `path` if it and every directory down to it from TRUSTED_ROOT are
+    owned by TRUSTED_UID, no symlink and not group- or world-writable, and it is a regular file
+    within `allowed_mode`; None if it does not exist; ConfigError if unsafe."""
     try:
         parts = path.relative_to(TRUSTED_ROOT).parts
     except ValueError:
@@ -508,8 +486,7 @@ def open_trusted(path: Path, allowed_mode: int) -> int | None:
 
 
 def is_trusted(path: Path, allowed_mode: int) -> bool:
-    """Whether `path` is safely root-owned (open_trusted), from its metadata alone: for files
-    the verifier does not read itself (its own copy, the serial module, the faillock service)."""
+    """Whether `path` is safely root-owned (open_trusted), for files the verifier does not read."""
     try:
         fd = open_trusted(path, allowed_mode)
     except ConfigError:
@@ -521,14 +498,11 @@ def is_trusted(path: Path, allowed_mode: int) -> bool:
 
 
 def read_trusted(path: Path, allowed_mode: int = 0o644) -> bytes | None:
-    """The bytes of a safely root-owned file (open_trusted) of at most KEY_FILE_LIMIT bytes;
-    None if it does not exist."""
+    """A safely root-owned file's bytes (open_trusted), at most KEY_FILE_LIMIT; None if absent."""
     fd = open_trusted(path, allowed_mode)
     if fd is None:
         return None
     try:
-        if os.fstat(fd).st_size > KEY_FILE_LIMIT:
-            raise ConfigError(f"{path} is too large")
         data = b""
         while chunk := os.read(fd, KEY_FILE_LIMIT + 1 - len(data)):
             data += chunk
@@ -630,8 +604,7 @@ def certificate_from_object(obj: bytes) -> bytes:
 
 
 def challenge_block(nonce: bytes) -> bytes:
-    """PKCS#1 v1.5 signature padding of SHA-256(nonce), exactly 256 bytes: the card applies the
-    raw private-key operation to it (mbedtls_rsa_private)."""
+    """PKCS#1 v1.5 padding of SHA-256(nonce), 256 bytes: the card applies the raw RSA to it."""
     digest_info = SHA256_DIGEST_INFO + hashlib.sha256(nonce).digest()
     return b"\x00\x01" + b"\xff" * (256 - 3 - len(digest_info)) + b"\x00" + digest_info
 
@@ -652,8 +625,7 @@ def failure(rc: int) -> Gone:
 class Card:
     """One tinyTouch reader, shared or (resident) exclusive. Every exchange runs inside a
     transaction: the firmware's chaining and GET RESPONSE buffers are global, so no other client
-    may interleave. A shared card reconnects after a reset; an exclusive one reports it as Gone,
-    and the listener lists the readers again."""
+    may interleave. A shared card reconnects after a reset."""
 
     def __init__(self, context: int, reader: str, exclusive: bool = False):
         self.reader = reader
@@ -676,7 +648,7 @@ class Card:
         raise failure(rc)
 
     def status(self) -> None:
-        """Whether the handle still holds the card (SCardStatus: nothing is sent to it)."""
+        """Whether the handle still holds the card; nothing is sent to it."""
         self.check(scard.SCardStatus(self.handle)[0])
 
     def close(self) -> None:
@@ -710,8 +682,7 @@ class Card:
         return reply[:-2], int.from_bytes(reply[-2:], "big")
 
     def command(self, apdu: bytes, limit: int) -> tuple[bytes, int]:
-        """One command and the rest of its reply through 61xx/GET RESPONSE
-        (respond_maybe_chunked), with the rounds and the length bounded."""
+        """One command and the rest of its reply through 61xx/GET RESPONSE, bounded."""
         data, sw = self.transmit(apdu)
         rounds = 0
         while sw >> 8 == 0x61:
@@ -720,8 +691,6 @@ class Card:
             rounds += 1
             more, sw = self.transmit(bytes([0x00, 0xC0, 0x00, 0x00, sw & 0xFF]))
             data += more
-            if len(data) > limit:
-                raise Malformed("reply too long")
         if len(data) > limit:
             raise Malformed("reply too long")
         return data, sw
@@ -731,8 +700,7 @@ class Card:
             raise Malformed("no PIV applet")
 
     def read_key(self) -> bytes | None:
-        """The 9A certificate's public key (SPKI DER) if it is RSA-2048; None if there is no
-        certificate or it holds another kind of key. A reply that does not parse is Malformed."""
+        """The 9A certificate's RSA-2048 public key (SPKI DER), else None; Malformed if garbled."""
         data, sw = self.command(GET_CERT_9A, CERT_LIMIT)
         if sw != DONE:
             return None
@@ -747,8 +715,7 @@ class Card:
         return spki(key)
 
     def sign(self, block: bytes, slot: int = SLOT_9A) -> tuple[int, bytes]:
-        """GENERAL AUTHENTICATE on `slot` (9A, or 9D: also RSA-2048) with 7C{82 00, 81 <block>},
-        in CLA 10 chained parts of at most 255 bytes, the last with CLA 00 and Le 00."""
+        """GENERAL AUTHENTICATE 7C{82 00, 81 <block>} on `slot`, chained in 255-byte parts."""
         inner = b"\x82\x00\x81\x82\x01\x00" + block
         payload = b"\x7c\x82" + len(inner).to_bytes(2, "big") + inner
         while len(payload) > 255:
@@ -790,11 +757,39 @@ def wait_for_readers(context: int, seconds: float) -> None:
         time.sleep(min(seconds, 0.05))
 
 
+def read_reader(context: int, name: str,
+                exclusive: bool = False) -> tuple[str | None, Card | None, bytes | None]:
+    """(None, the open card, its 9A key or None), or (why, None, None) with the card closed:
+    "busy" (another client holds it), "failing" (no answer, a reset) or "malformed". Raises
+    Refused and ContextLost from connecting, and ContextLost from the exchange."""
+    try:
+        card = Card(context, name, exclusive)
+    except Retry:
+        return "busy", None, None
+    except (Refused, ContextLost):
+        raise
+    except Gone:
+        return "failing", None, None  # not powered yet, or gone again
+    try:
+        with card.transaction():
+            card.select()
+            der = card.read_key()
+        return None, card, der
+    except ContextLost:
+        card.close()
+        raise
+    except (Retry, Gone):
+        why = "failing"
+    except Malformed:
+        why = "malformed"
+    card.close()
+    return why, None, None
+
+
 def find_card(context: int, keys: dict[bytes, rsa.RSAPublicKey],
               deadline: float) -> tuple[Card, bytes]:
-    """The tinyTouch whose 9A key is enrolled. Raises NotFound: NO_KEY if every tinyTouch reader
-    holds another key, ABSENT if none answered before `deadline` (reason "busy" if another
-    client held the card exclusively: the lock screen, which is listening)."""
+    """The tinyTouch whose 9A key is enrolled. NotFound: NO_KEY if every reader holds another
+    key, ABSENT if none answered before `deadline` ("busy": the lock screen holds it)."""
     mismatched: set[str] = set()
     busy = False
     while True:
@@ -806,25 +801,17 @@ def find_card(context: int, keys: dict[bytes, rsa.RSAPublicKey],
             if name in mismatched:
                 continue
             try:
-                card = Card(context, name)
-            except Retry:
-                busy = True
-                continue
+                why, card, der = read_reader(context, name)
             except Gone:
-                continue  # the card may not be powered yet
-            try:
-                with card.transaction():
-                    card.select()
-                    der = card.read_key()
-            except (Retry, Gone):
-                card.close()
                 continue
-            except Malformed:
-                der = None
+            busy |= why == "busy"
+            if why in ("busy", "failing"):
+                continue
             if der in keys:
                 return card, der
-            card.close()
-            mismatched.add(name)
+            if card is not None:
+                card.close()
+            mismatched.add(name)  # a malformed certificate counts as another key
         if names and mismatched.issuperset(names):
             raise NotFound(NO_KEY, "other_key")
         left = deadline - time.monotonic()
@@ -837,17 +824,11 @@ def find_card(context: int, keys: dict[bytes, rsa.RSAPublicKey],
 
 def challenge(card: Card, check_kind: bool) -> tuple[bytes, int, bytes, str | None]:
     """One attempt: (nonce, status, reply, window kind or None). With `check_kind`, a signature
-    is followed in the same transaction by two probes, each on a fresh random block, that tell
-    the window that signed it (piv.c handle_general_authenticate):
-
-    - a touch window (piv_note_user_presence) grants two operations, one per slot: the 9A probe
-      is refused without consuming anything (slot_already_used), and the 9D probe signs;
-    - the serial AUTH window (piv_note_configuration_presence) allows repeated slots: with an
-      operation left it signs the 9A probe; with none (the main challenge took the last) the
-      window is closed and refuses the 9D probe too.
-
-    Returns "touch" (9A refused, 9D signed with a well-formed reply, whose value is discarded),
-    "auth" (9A probe signed) or "other" (anything else)."""
+    is followed in the same transaction by two probes on fresh blocks that tell which window
+    signed it (piv.c handle_general_authenticate). A touch window grants one operation per slot,
+    so it refuses the 9A probe (slot_already_used) and signs the 9D one: "touch". The serial
+    AUTH window repeats slots, so it signs the 9A probe ("auth"), or, with no operation left, is
+    closed and refuses the 9D probe too ("other", as is anything else)."""
     nonce = os.urandom(32)
     kind = None
     with card.transaction():
@@ -867,8 +848,7 @@ def challenge(card: Card, check_kind: bool) -> tuple[bytes, int, bytes, str | No
 
 
 class Waiter:
-    """The pause between challenges, every POLL seconds, ended early by Enter on the tty, the
-    deadline, or PAM going away."""
+    """The pause between challenges, ended early by Enter, the deadline or PAM going away."""
 
     def __init__(self, tty: int | None, deadline: float, parent: int):
         self.tty, self.deadline, self.parent = tty, deadline, parent
@@ -890,8 +870,7 @@ class Waiter:
                     typed = b"."
                 except OSError:
                     typed = b""
-                # A whole line in canonical mode, single keys otherwise; end of file or a
-                # hang-up also ends the wait.
+                # a line in canonical mode, keys otherwise; end of file or a hang-up
                 if not typed or b"\n" in typed or b"\r" in typed:
                     return "enter"
         if getppid() != self.parent:
@@ -900,8 +879,8 @@ class Waiter:
 
 
 def judge(key: rsa.RSAPublicKey, nonce: bytes, reply: bytes, kind: str | None) -> tuple[int, str]:
-    """A signature given after a refusal: (OK, "verified") only if it is well-formed, verifies
-    with the enrolled key and came from a touch window (challenge); else (BAD_SIGNATURE, why)."""
+    """(OK, "verified") only for a well-formed signature by `key` from a touch window, else
+    (BAD_SIGNATURE, why)."""
     if len(reply) != 264 or not reply.startswith(SIGNED_HEADER):
         return BAD_SIGNATURE, "malformed"
     try:
@@ -916,11 +895,10 @@ def judge(key: rsa.RSAPublicKey, nonce: bytes, reply: bytes, kind: str | None) -
 
 
 class Attempts:
-    """The challenges of one wait, under the fresh-touch rule. The first full challenge goes out
-    before the prompt: a signature then comes from a window opened earlier (a stray touch, the
-    CLI's AUTH) and is discarded. The probe must be full-size, because the firmware spends the
-    window before it checks the length. A signature counts only after the card has refused at
-    least once in this wait (a Retry is not a refusal), and only from a touch window (judge)."""
+    """The challenges of one wait, under the fresh-touch rule: a signature counts only after the
+    card has refused once in this wait (a Retry is not a refusal), so one from a window opened
+    earlier (a stray touch, the CLI's AUTH) is discarded and noted once. The first challenge,
+    before the prompt, is full-size: the firmware spends the window before checking length."""
 
     def __init__(self, card: Card, key: rsa.RSAPublicKey, note=lambda event: None):
         self.card, self.key, self.note = card, key, note
@@ -928,8 +906,7 @@ class Attempts:
         self.stale = False  # a signature came before any refusal
 
     def next(self) -> tuple[int, str] | None:
-        """One challenge: None while there is nothing to accept (refused, busy, a stale window),
-        else (code, reason)."""
+        """One challenge: None while there is nothing to accept, else (code, reason)."""
         try:
             nonce, sw, reply, kind = challenge(self.card, check_kind=self.refused)
         except Retry:
@@ -938,7 +915,8 @@ class Attempts:
             self.refused = True
             return None
         if sw == DONE and not self.refused:
-            self.note("stale_window")
+            if not self.stale:
+                self.note("stale_window")
             self.stale = True
             return None
         if sw == DONE:
@@ -947,10 +925,9 @@ class Attempts:
 
 
 class Prompt:
-    """What a wait shows: its prompt once, after the first challenge, with a discarded earlier
-    touch told on the same line (a polkit dialog shows only its latest line); and with
-    `closing` (no terminal, where the password prompt that follows would say it), one line
-    when a wait that was shown ends without a verified touch."""
+    """A wait's prompt, shown once after the first challenge, a discarded touch told on the same
+    line (a polkit dialog shows only its latest line); with `closing` (no terminal), one line
+    when a shown wait ends without a verified touch."""
 
     def __init__(self, text: str, closing: bool = False, shown=lambda: None):
         self.text, self.closing, self.on_show = text, closing, shown
@@ -968,8 +945,7 @@ class Prompt:
 
 def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: Prompt,
                 note=lambda event: None) -> tuple[int, str]:
-    """Challenges until a signature, the end of the wait (Enter, the deadline) or PAM going
-    away; the prompt is shown after the first challenge (Attempts)."""
+    """Challenges until a signature, the end of the wait or PAM going away."""
     attempts = Attempts(card, key, note)
     while True:
         outcome = attempts.next()
@@ -983,22 +959,14 @@ def await_touch(card: Card, key: rsa.RSAPublicKey, waiter: Waiter, prompt: Promp
 
 
 class Listener:
-    """--timeout 0, the lock screen's listener: runs until a verified touch or PAM going away.
-    Absence, removal, card resets, pcscd restarts and refusals are waited out: while the device
-    is away it looks at sysfs only, every ABSENT_POLL, and holds no pcscd context; a card error
-    drops the handle and lists the readers again, a context error drops the context, and pcscd
-    refusing a context or a connection (it does while the session is inactive) is waited out:
-    each is retried after a back-off from BACKOFF[0] doubling to BACKOFF[1], reset when the
-    device comes back or the card answers a challenge. While it listens it holds the card
-    exclusively, so no other wait can take the touch (they find it busy). Every loop re-arms the
-    HEARTBEAT alarm.
-
-    A bad signature is logged and waited out (BAD_PAUSE); after BAD_CAP in one run it is capped:
-    it sends no more challenges but goes on holding the card exclusively until PAM goes away,
-    following it through unplugging and replugging as before (its hold checked with
-    SCardStatus, which sends the card nothing), so no other wait takes a touch made at the lock
-    screen. Ending would only let Plasma start a new listener with a new count. A verified
-    touch must also pass `gate`, a callable that returns None or the reason it refuses."""
+    """--timeout 0, the lock screen's listener: runs until a verified touch that passes `gate`
+    (None, or the reason it refuses) or PAM going away. Absence, removal, resets, pcscd restarts
+    and refusals (pcscd's, while the session is inactive) are waited out: while the device is
+    away it reads sysfs only and holds no pcscd context; errors drop the handle or context and
+    retry after a back-off, reset when the device comes back or the card answers. It holds the
+    card exclusively, so no other wait can take the touch. After BAD_CAP bad signatures it sends
+    no more challenges but keeps holding the card until PAM goes away, so no other wait takes a
+    touch made at the lock screen; ending would only let Plasma start one with a new count."""
 
     def __init__(self, keys: dict[bytes, rsa.RSAPublicKey], prompt: Prompt, fields: dict,
                  gate=lambda: None):
@@ -1009,7 +977,6 @@ class Listener:
         self.away = False
         self.busy = False  # another client held the card at the last look
         self.listening = False
-        self.noted: set[str] = set()  # warnings already logged in this listening
         self.bad = 0
         self.capped = False
 
@@ -1017,9 +984,7 @@ class Listener:
         log(kind, priority, **self.fields, event=kind, **values)
 
     def note(self, event: str) -> None:
-        if event not in self.noted:
-            self.noted.add(event)
-            self.event(event, syslog.LOG_WARNING, key=key_id(self.der)[:16])
+        self.event(event, syslog.LOG_WARNING, key=key_id(self.der)[:16])
 
     def pause(self, seconds: float) -> None:
         if getppid() != self.parent:
@@ -1081,10 +1046,8 @@ class Listener:
 
     def acquire(self) -> None:
         """Connect to the reader whose key is enrolled, or wait for one; NotFound(NO_KEY) if
-        every tinyTouch reader holds another key or no certificate. A reader that does not
-        answer, or answers outside what the firmware sends (as right after a resume), is tried
-        again after a back-off; one another client holds is tried again, with one `paused`
-        event (reason busy) for as long as it stays held."""
+        every tinyTouch reader holds another key or none. A failing reader is tried again after
+        a back-off; a held one with one `paused` event (busy) for as long as it stays held."""
         if self.context is None:
             rc, context = scard.SCardEstablishContext(scard.SCARD_SCOPE_SYSTEM)
             if rc != scard.SCARD_S_SUCCESS:
@@ -1093,30 +1056,14 @@ class Listener:
         names = tinytouch_readers(self.context)
         mismatched, busy, failing = set(), False, False
         for name in names:
-            try:
-                card = Card(self.context, name, exclusive=True)
-            except Retry:
-                busy = True  # another client holds it (a wait, until its own wait ends)
-                continue
-            except (Refused, ContextLost):
-                raise
-            except Gone:
-                failing = True  # not powered yet, or gone again
-                continue
-            try:
-                with card.transaction():
-                    card.select()
-                    der = card.read_key()
-            except ContextLost:
-                card.close()
-                raise
-            except (Retry, Gone, Malformed):
-                card.close()
-                failing = True
+            why, card, der = read_reader(self.context, name, exclusive=True)
+            busy |= why == "busy"  # a wait, until its own wait ends
+            failing |= why in ("failing", "malformed")  # as right after a resume
+            if why:
                 continue
             if der in self.keys:
                 self.card, self.der, self.busy = card, der, False
-                self.attempts, self.noted = Attempts(card, self.keys[der], self.note), set()
+                self.attempts = Attempts(card, self.keys[der], self.note)
                 return
             card.close()
             mismatched.add(name)
@@ -1134,8 +1081,7 @@ class Listener:
             self.pause(0)
 
     def listen(self) -> bool:
-        """One challenge, then the pause before the next; True for a verified touch that
-        passes the gate."""
+        """One challenge and the pause after it; True for a verified touch the gate passes."""
         try:
             outcome = self.attempts.next()
         except Malformed:
@@ -1169,8 +1115,6 @@ class Listener:
 # Verification under PAM.
 
 def service_label(service: str) -> str:
-    if service in LABELS:
-        return LABELS[service]
     return service if re.fullmatch(r"[A-Za-z0-9._-]{1,32}", service) else "this request"
 
 
@@ -1208,11 +1152,10 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
     if user is None:
         return finish(NO_KEY, "user")
     where = locality()
-    if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4 (see Listener)
+    if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4
         return finish(PASSWORD if timeout else CONFIG, where)
-    if not timeout:
-        if not is_trusted(PAM_CONFDIR / FAILLOCK_SERVICE, 0o644):
-            return finish(CONFIG, "faillock_file")
+    if not timeout and not is_trusted(PAM_CONFDIR / FAILLOCK_SERVICE, 0o644):
+        return finish(CONFIG, "faillock_file")
     tty = open_tty(tty_path, user) if tty_path and timeout else None
     prompt = Prompt(prompt_text(service, tty is not None, timeout), closing=tty is None,
                     shown=lambda: log("waiting", syslog.LOG_INFO, **fields, event="waiting",
@@ -1248,18 +1191,13 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
                 card, der = find_card(context, enrolled, start + READER_WAIT)
             except NotFound as missing:
                 return finish(missing.code, missing.reason)
-            deadline = start + timeout if timeout else math.inf
-            noted = set()
-
             def note(event: str) -> None:
-                if event not in noted:
-                    noted.add(event)
-                    log(event, syslog.LOG_WARNING, **fields, event=event, key=key_id(der)[:16])
+                log(event, syslog.LOG_WARNING, **fields, event=event, key=key_id(der)[:16])
 
             with echo_off(tty):
                 try:
                     code, reason = await_touch(card, enrolled[der],
-                                               Waiter(tty, deadline, parent), prompt, note)
+                                               Waiter(tty, start + timeout, parent), prompt, note)
                 except Malformed:
                     code, reason = BAD_SIGNATURE, "malformed"
                 except Gone:
@@ -1304,9 +1242,8 @@ def port_in_use(path: str) -> bool:
 
 
 def serial_module():
-    """tinytouch_serial, installed beside this file (python -I leaves its directory off the
-    path; the directory and the file were checked to be root-owned before this runs). Root
-    writes no bytecode cache beside it."""
+    """tinytouch_serial, installed beside this file and checked root-owned (python -I leaves
+    its directory off the path); root writes no bytecode cache beside it."""
     sys.dont_write_bytecode = True
     try:
         return importlib.import_module("tinytouch_serial")
@@ -1400,9 +1337,7 @@ def write_atomically(path: Path, data: bytes, mode: int) -> None:
 
 
 def read_regular(path: Path) -> tuple[bytes, int]:
-    """The bytes and permission bits of a regular file, read through one descriptor opened
-    without following a symlink. FileNotFoundError if it does not exist; OSError if it is a
-    symlink (ELOOP) or not a regular file."""
+    """(bytes, permission bits) of a regular file, read without following a symlink (ELOOP)."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
@@ -1442,8 +1377,7 @@ def back_up(files: list[tuple[str, bytes, int]], under: str = "") -> Path:
 
 
 def back_up_files(names: list[str]) -> int:
-    """--back-up, run only as the installed copy: save the files root is about to replace (the
-    installed verifier, a PAM file). A file that does not exist is noted and skipped."""
+    """--back-up, run only as the installed copy: save the files root is about to replace."""
     if geteuid() != 0:
         say(f"error: backups go to {BACKUP_ROOT}; run it as root")
         return CONFIG
@@ -1588,7 +1522,7 @@ class Parser(argparse.ArgumentParser):
 
 def timeout_value(text: str) -> float:
     value = float(text)
-    if not 0 <= value <= 3600 or math.isnan(value):
+    if not 0 <= value <= 3600:  # NaN fails too
         raise ValueError(text)
     return value
 
