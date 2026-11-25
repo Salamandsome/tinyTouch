@@ -34,11 +34,8 @@ LINUX = TESTS.parent
 sys.path.insert(0, str(TESTS))
 sys.path.insert(0, str(LINUX))
 import tinytouch_piv as tp  # noqa: E402
-import tinytouch_serial as ts  # noqa: E402
-from fake_device import FakeDevice, new_state  # noqa: E402
 from fake_libs import FakePam, FakeSystemd  # noqa: E402
 from fake_pcsc import FakeCard, FakeScard, self_signed, shared_key, spki_pem  # noqa: E402
-from test_serial import ModemLines  # noqa: E402
 
 USER = pwd.getpwuid(os.getuid()).pw_name
 SUDO_PROMPT = "Touch tinyTouch to approve sudo, or press Enter for password."
@@ -100,8 +97,6 @@ class Fixture(unittest.TestCase):
         self.faillock = self.confdir / tp.FAILLOCK_SERVICE
         self.faillock.write_bytes((LINUX / "pam.d" / tp.FAILLOCK_SERVICE).read_bytes())
         self.faillock.chmod(0o644)
-        self.proc = self.tmp / "proc"
-        self.proc.mkdir()
         self.scard = FakeScard()
         self.card = self.scard.card
         self.logs = []
@@ -110,7 +105,7 @@ class Fixture(unittest.TestCase):
         patches = mock.patch.multiple(
             tp, SYS_ROOT=self.sys, KEY_DIR=self.keys, TRUSTED_ROOT=self.root,
             TRUSTED_UID=os.getuid(), BACKUP_ROOT=self.root / "var" / "lib" / "tinytouch" / "backup",
-            PROC=self.proc, POLL=0.01, READER_WAIT=0.3, ABSENT_POLL=0.02, BACKOFF=(0.02, 0.16),
+            POLL=0.01, READER_WAIT=0.3, ABSENT_POLL=0.02, BACKOFF=(0.02, 0.16),
             BAD_PAUSE=0.05, scard=self.scard, systemd=self.systemd, pam=self.pam,
             PAM_CONFDIR=self.confdir, write_log=self.capture_log,
             alarm=self.alarms.append, getppid=lambda: self.parent)
@@ -1256,17 +1251,13 @@ class SourceTest(unittest.TestCase):
     def test_only_allowed_imports(self):
         modules = set(re.findall(r"^\s*(?:from|import) ([a-z_]+)", self.source, re.M))
         allowed = {"argparse", "contextlib", "ctypes", "datetime", "errno", "hashlib",
-                   "importlib", "math", "os", "pwd", "re", "select", "signal", "stat", "sys",
+                   "math", "os", "pwd", "re", "select", "signal", "stat", "sys",
                    "syslog", "tempfile", "termios", "time", "pathlib", "cryptography",
                    "smartcard"}
         self.assertLessEqual(modules, allowed)
 
     def test_other_waits_give_up_on_a_busy_card_within_2_s(self):
         self.assertLessEqual(tp.READER_WAIT, 2.0)  # step 5 item 10
-
-    def test_checks_cover_status_check(self):
-        import tinytouch
-        self.assertLessEqual(set(tinytouch.CHECKS), set(tp.DEVICE_CHECKS))
 
 
 class LibraryTest(unittest.TestCase):
@@ -1781,23 +1772,15 @@ class BackUpTest(Fixture):
 class EnrolTest(Fixture):
     def setUp(self):
         super().setUp()
-        self.state = new_state(piv="ready", fingers={1: 4})
-        self.device = FakeDevice(self.state)
-        self.addCleanup(self.device.vanish)
         self.installed = self.root / tp.INSTALLED.relative_to("/")
         self.installed.parent.mkdir(parents=True)
         for directory in self.installed.relative_to(self.root).parents:
             (self.root / directory).chmod(0o755)
         self.installed.write_bytes((LINUX / "tinytouch_piv.py").read_bytes())
         self.installed.chmod(0o755)
-        self.serial_copy = self.installed.parent / "tinytouch_serial.py"
-        self.serial_copy.write_bytes((LINUX / "tinytouch_serial.py").read_bytes())
-        self.serial_copy.chmod(0o644)
         patches = [mock.patch.object(tp, "geteuid", lambda: 0),
                    mock.patch.object(tp, "SELF", self.installed),
-                   mock.patch.object(tp, "ENROL_TIMEOUT", 5.0),
-                   mock.patch.object(ts, "find_ports", lambda: list(self.state.paths)),
-                   mock.patch.object(ts.fcntl, "ioctl", ModemLines())]
+                   mock.patch.object(tp, "ENROL_TIMEOUT", 5.0)]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -1814,20 +1797,11 @@ class EnrolTest(Fixture):
         self.assertIn(f"SHA256:{tp.key_id(spki_der(self.card.key))}", self.out)
         self.assertIn(f"wrote {self.path}", self.out)
         self.assertEqual(self.card.results, [0x6982, 0x9000, 0x6982, 0x9000])
-        self.assertEqual(self.state.commands, ["STATUS"])
         self.assertEqual([p.name for p in self.keys.iterdir()], [self.path.name])
         self.assert_card_left_clean()
         # The verifier accepts what pairing wrote.
         self.card.on_ga[6] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
-
-    def test_a_verifier_larger_than_a_key_file_can_pair(self):
-        with self.installed.open("ab") as installed:
-            installed.write(b"#" * (tp.KEY_FILE_LIMIT + 1))
-        self.serial_copy.write_bytes(self.serial_copy.read_bytes() + b"#" * tp.KEY_FILE_LIMIT)
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.pair(), 0)
-        self.assertEqual(self.path.read_bytes(), spki_pem(self.card.key))
 
     def test_creates_missing_directories(self):
         subprocess.run(["rm", "-rf", str(self.keys.parent)])
@@ -1887,70 +1861,21 @@ class EnrolTest(Fixture):
         self.assertFalse(self.path.exists())
         self.assertEqual(self.scard.transmits, 0)
 
-    def test_refuses_with_no_finger(self):
-        self.state.fingers = {}
-        self.assert_refused("no finger is enrolled")
-
-    def test_refuses_when_status_check_fails(self):
-        self.state.values["piv_auto_type"] = 1
-        self.assert_refused("piv_auto_type=1")
-
-    def test_refuses_without_keys(self):
-        self.state.piv = "unconfigured"
-        self.assert_refused("piv=unconfigured")
-
-    def test_refuses_a_busy_serial_port(self):
-        holder = self.proc / "4242" / "fd"
-        holder.mkdir(parents=True)
-        (holder / "5").symlink_to(self.device.path)
-        self.assert_refused("in use by another program")
-        self.assertEqual(self.state.commands, [])
-
-    def test_refuses_without_a_serial_port(self):
-        self.state.paths[:] = []
-        self.assert_refused("no tinyTouch serial port")
-
     def test_refuses_without_root(self):
         with mock.patch.object(tp, "geteuid", lambda: 1000):
             self.assert_refused("as root")
-        self.assertEqual(self.state.commands, [])
 
     def test_refuses_to_run_from_a_checkout(self):
         with mock.patch.object(tp, "SELF", LINUX / "tinytouch_piv.py"):
             self.assert_refused("installed, root-owned")
         self.installed.chmod(0o775)
         self.assert_refused("installed, root-owned")
-        self.assertEqual(self.state.commands, [])
-
-    def test_refuses_an_untrusted_serial_module(self):
-        self.serial_copy.chmod(0o664)
-        self.assert_refused("tinytouch_serial.py")
-        self.serial_copy.chmod(0o644)
-        fstat = KeyStoreTest.owned_by_someone_else(
-            os.fstat, lambda fd, info: os.readlink(f"/proc/self/fd/{fd}") == str(self.serial_copy))
-        with mock.patch.object(tp.os, "fstat", fstat):
-            self.assert_refused("tinytouch_serial.py")
-        self.serial_copy.unlink()
-        self.assert_refused("tinytouch_serial.py")
-        self.assertEqual(self.state.commands, [])
-
-    def test_serial_module_writes_no_bytecode(self):
-        # Imported afresh from beside the installed verifier, as under `python3 -I`.
-        path = [p for p in sys.path if Path(p).resolve() != LINUX]
-        with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", path), \
-                mock.patch.object(sys, "dont_write_bytecode", False):
-            sys.modules.pop("tinytouch_serial", None)
-            module = tp.serial_module()
-            self.assertTrue(sys.dont_write_bytecode)
-        self.assertEqual(Path(module.__file__), self.serial_copy)
-        self.assertFalse((self.installed.parent / "__pycache__").exists())
 
     def test_refuses_bad_user_names(self):
         for name in ("../x", "no_such_user_tinytouch", ""):
             with self.subTest(name=name):
                 self.assertEqual(self.run_main("--enrol", "--user", name, env={}), 4)
         self.assertEqual(self.run_main("--enrol", env={}), 4)
-        self.assertEqual(self.state.commands, [])
 
     def test_no_touch_writes_nothing(self):
         self.assertEqual(self.pair("--timeout", "0.3"), 1)

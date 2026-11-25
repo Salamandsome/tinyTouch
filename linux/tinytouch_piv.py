@@ -60,7 +60,6 @@ import ctypes  # noqa: E402
 import datetime  # noqa: E402
 import errno  # noqa: E402
 import hashlib  # noqa: E402
-import importlib  # noqa: E402
 import math  # noqa: E402
 import pwd  # noqa: E402
 import re  # noqa: E402
@@ -91,7 +90,6 @@ IDENT = INSTALLED.name
 SYS_ROOT = Path("/sys")
 KEY_DIR = Path("/etc/tinytouch/keys")
 BACKUP_ROOT = Path("/var/lib/tinytouch/backup")
-PROC = Path("/proc")
 DEV = "/dev"
 SELF = Path(__file__)
 # The verifier's own PAM directory, linux/pam.d installed beside it, root-owned like it: the
@@ -121,9 +119,6 @@ alarm = signal.alarm
 
 VENDOR, PRODUCT, NAME = "303a", "4001", "tinyTouch"  # as tinytouch_serial.find_ports
 USER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-# What `tinytouch.py status --check` requires, plus keys: pairing refuses a device without them.
-DEVICE_CHECKS = (("protocol", "6"), ("mode", "piv"), ("piv_auto_type", "0"), ("piv_touch", "off"),
-                 ("ota", "idle"), ("sensor", "ready"), ("piv", "ready"))
 
 PIV_AID = bytes.fromhex("a00000030800001000")  # piv.c PIV_AID
 SELECT = bytes([0x00, 0xA4, 0x04, 0x00, len(PIV_AID)]) + PIV_AID
@@ -1221,70 +1216,6 @@ def say(text: str) -> None:
     print(text, flush=True)
 
 
-def port_in_use(path: str) -> bool:
-    """Whether another process holds the serial node open. Root passes TIOCEXCL, so the
-    exclusive open that protects the CLI cannot be relied on here."""
-    target = os.path.realpath(path)
-    for fd_dir in PROC.glob("[0-9]*/fd"):
-        if fd_dir.parent.name == str(os.getpid()):
-            continue
-        try:
-            links = list(fd_dir.iterdir())
-        except OSError:
-            continue
-        for link in links:
-            try:
-                if os.readlink(link) == target:
-                    return True
-            except OSError:
-                continue
-    return False
-
-
-def serial_module():
-    """tinytouch_serial, installed beside this file and checked root-owned (python -I leaves
-    its directory off the path); root writes no bytecode cache beside it."""
-    sys.dont_write_bytecode = True
-    try:
-        return importlib.import_module("tinytouch_serial")
-    except ImportError:
-        sys.path.insert(0, str(SELF.parent))
-        return importlib.import_module("tinytouch_serial")
-
-
-def device_problems() -> list[str]:
-    """Why the attached device may not be paired: the `status --check` conditions, keys, and at
-    least one enrolled finger (with none, the serial AUTH grants windows without a touch)."""
-    if not is_trusted(SELF.parent / "tinytouch_serial.py", 0o644):
-        return ["tinytouch_serial.py is not installed beside the verifier as a root-owned "
-                "file of mode 644 (repeat the install lines in linux/README.md)"]
-    try:
-        ts = serial_module()
-    except ImportError:
-        return ["tinytouch_serial.py is not installed beside the verifier"]
-    ports = ts.find_ports()
-    if len(ports) != 1:
-        return ["no tinyTouch serial port found" if not ports
-                else "several tinyTouch units are attached; leave only one"]
-    if port_in_use(ports[0]):
-        return [f"{ports[0]} is in use by another program; close it and try again"]
-    try:
-        with ts.Port(ports[0]) as port:
-            status = port.status()
-    except OSError as exc:
-        if exc.errno == errno.EBUSY:
-            return [f"{ports[0]} is in use by another program; close it and try again"]
-        return [f"cannot open {ports[0]}: {exc.strerror}"]
-    except ts.DeviceError as exc:
-        return [f"cannot read the device's status: {exc}"]
-    problems = [f"{key}={status.get(key, '-')} (needs {want})"
-                for key, want in DEVICE_CHECKS if status.get(key) != want]
-    if not status.get("fingerprints", "0").isdecimal() or int(status["fingerprints"]) < 1:
-        problems.append("no finger is enrolled (enroll one first: without one the device "
-                        "grants access without a touch)")
-    return problems
-
-
 def enrolled_owners(der: bytes) -> set[str]:
     """Users whose key file already holds this key."""
     owners = set()
@@ -1429,12 +1360,6 @@ def enrol(name: str | None, timeout: float) -> int:
         say(f"error: pairing runs only from the installed, root-owned verifier ({INSTALLED}), "
             "never from a checkout")
         return CONFIG
-    problems = device_problems()
-    if problems:
-        say("error: the tinyTouch is not ready to pair:")
-        for problem in problems:
-            say(f"  {problem}")
-        return CONFIG
     start = time.monotonic()
     load_scard()
     context = open_context(start + READER_WAIT)
@@ -1562,7 +1487,7 @@ def main(argv: list[str], env: dict, *, guarded: bool = False) -> int:
         if args.enrol:
             timeout = ENROL_TIMEOUT if args.timeout is None else args.timeout
             if guarded:
-                guard(timeout + 55 if timeout else 0)  # the serial STATUS may take 20 s
+                guard(timeout)
             return enrol(args.user, timeout)
         timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
         fields["mode"] = "timed" if timeout else "resident"

@@ -26,6 +26,7 @@ FINGERS, VIEWS, TEMPLATE_LIMIT = 10, 4, 40  # finger_profiles.h
 VIEW_NAMES = ("left edge", "right edge", "top", "center")  # upstream ENROLLMENT_VIEWS
 CHECKS = (("protocol", "6"), ("mode", "piv"), ("piv_auto_type", "0"), ("piv_touch", "off"),
           ("ota", "idle"), ("sensor", "ready"))
+PAIR_CHECKS = CHECKS + (("piv", "ready"),)
 SUMMARY = ("firmware", "build", "protocol", "mode", "piv", "sensor", "fingerprints", "ota",
            "piv_auto_type", "piv_touch", "piv_visible")
 
@@ -175,12 +176,17 @@ def cmd_status(args: argparse.Namespace) -> int:
             say(f"{key:15} {status.get(key, '-')}")
     if not args.check:
         return 0
-    failed = [(key, want) for key, want in CHECKS if status.get(key) != want]
-    for key, want in failed:
-        say(f"FAIL {key}={status.get(key, '-')} (needs {want})")
+    failed = check_failures(status, CHECKS)
+    for failure in failed:
+        say(f"FAIL {failure}")
     if not failed:
         say("All checks passed.")
     return 1 if failed else 0
+
+
+def check_failures(status: dict[str, str], checks: tuple[tuple[str, str], ...]) -> list[str]:
+    return [f"{key}={status.get(key, '-')} (needs {want})"
+            for key, want in checks if status.get(key) != want]
 
 
 def cmd_logs(args: argparse.Namespace) -> int:
@@ -423,9 +429,9 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_pair(args: argparse.Namespace) -> int:
-    """Hand over, through sudo, to the installed verifier's --enrol: root writes
-    /etc/tinytouch/keys only from code it owns, never from this user-writable checkout, so this
-    command itself refuses to run as root."""
+    """Check the device as this user, then hand over, through sudo, to the installed verifier's
+    --enrol: root writes /etc/tinytouch/keys only from code it owns, never from this
+    user-writable checkout, so this command itself refuses to run as root."""
     if os.geteuid() == 0:
         raise CliError("run `tinytouch.py pair` as yourself, not as root: it starts the installed "
                        "verifier through sudo, so no code from this checkout runs as root")
@@ -433,6 +439,14 @@ def cmd_pair(args: argparse.Namespace) -> int:
         raise CliError(f"{VERIFIER} is not installed. Pairing runs only from that root-owned "
                        "copy, never from this checkout as root; install it first "
                        "(linux/README.md, Fingerprint for sudo)")
+    with open_port(args) as port:
+        status = port.status()
+    problems = check_failures(status, PAIR_CHECKS)
+    if not status.get("fingerprints", "0").isdecimal() or int(status["fingerprints"]) < 1:
+        problems.append("no finger is enrolled (enroll one first: without one the device "
+                        "grants access without a touch)")
+    if problems:
+        raise CliError("the tinyTouch is not ready to pair: " + "; ".join(problems))
     try:
         os.execvp("sudo", ["sudo", VERIFIER, "--enrol", "--user", args.user])
     except OSError as exc:

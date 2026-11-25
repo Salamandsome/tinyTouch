@@ -114,7 +114,6 @@ runs from the checkout as root. The first time:
 
     sudo install -d -m 0755 /usr/local/lib/tinytouch /usr/local/lib/tinytouch/pam.d /etc/tinytouch /etc/tinytouch/keys
     sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify
-    sudo install -m 0644 linux/tinytouch_serial.py /usr/local/lib/tinytouch/
     sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
 
 `pam.d/` is the verifier's own PAM directory, used only by the lock screen (below). To update
@@ -124,10 +123,9 @@ which `sudo` running meanwhile sees as one file or the other, never half of one.
 only if the one before it worked:
 
     sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify.new && \
-    sudo /usr/local/lib/tinytouch/tinytouch-verify.new --back-up /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/tinytouch_serial.py /usr/local/lib/tinytouch/pam.d/tinytouch-faillock /usr/local/lib/tinytouch/pam.d/other && \
+    sudo /usr/local/lib/tinytouch/tinytouch-verify.new --back-up /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/pam.d/tinytouch-faillock /usr/local/lib/tinytouch/pam.d/other && \
     sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify && \
     sudo install -d -m 0755 /usr/local/lib/tinytouch/pam.d && \
-    sudo install -m 0644 linux/tinytouch_serial.py /usr/local/lib/tinytouch/ && \
     sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
 
 To go back, put the saved verifier from the backup folder that `--back-up` printed in place the
@@ -148,9 +146,11 @@ Pairing records the device's public key as yours in `/etc/tinytouch/keys/USER.pe
 
 Run it as yourself: it calls `sudo` itself to start the installed copy
 (`sudo /usr/local/lib/tinytouch/tinytouch-verify --enrol --user NAME`, which can also be run
-directly), and refuses to run as root, so no code from the checkout runs as root. Pairing refuses unless `status --check` passes, the device has keys and at least one finger
-is enrolled, and the serial port is free. It shows the key's SHA-256 fingerprint and asks for one
-touch, checked exactly as `sudo` will check it. A key already paired with another user is
+directly), and refuses to run as root, so no code from the checkout runs as root. Before it
+calls `sudo`, it checks the device as you: the serial port must be free, `status --check` must
+pass, the device must have keys and at least one enrolled finger. Root does not repeat these
+checks, so running the verifier directly skips them. The verifier shows the key's SHA-256
+fingerprint and asks for one touch, checked exactly as `sudo` will check it. A key already paired with another user is
 refused. An earlier key file for the same user is replaced, and its copy kept in a new backup
 folder (below), under `keys/`. After a factory reset the device has new keys: pair again.
 

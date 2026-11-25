@@ -390,39 +390,45 @@ class UpdateTest(CliTest):
 
 
 class PairTest(CliTest):
+    def pair(self, state=None, device=True, uid=1000, verifier=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tinytouch-verify"
+            if verifier:
+                path.write_text("")
+            with mock.patch.object(tt, "VERIFIER", str(path)), \
+                    mock.patch.object(tt.os, "geteuid", lambda: uid), \
+                    mock.patch.object(tt.os, "execvp") as self.execvp:
+                code = self.run_cli("pair", "--user", "someone", device=device,
+                                    state=state or new_state(piv="ready", fingers=dict(ONE)))
+        self.verifier = str(path)
+        return code
+
     def test_runs_the_installed_verifier_through_sudo(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            verifier = Path(tmp) / "tinytouch-verify"
-            verifier.write_text("")
-            with mock.patch.object(tt, "VERIFIER", str(verifier)), \
-                    mock.patch.object(tt.os, "geteuid", lambda: 1000), \
-                    mock.patch.object(tt.os, "execvp") as execvp, \
-                    mock.patch.object(tt.os, "execv") as execv:
-                tt.main(["pair", "--user", "someone"])
-        execvp.assert_called_once_with(
-            "sudo", ["sudo", str(verifier), "--enrol", "--user", "someone"])
-        execv.assert_not_called()
+        self.pair()
+        self.execvp.assert_called_once_with(
+            "sudo", ["sudo", self.verifier, "--enrol", "--user", "someone"])
+        self.assertEqual(self.state.commands, ["STATUS"])
 
-    def test_refuses_to_run_as_root(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            verifier = Path(tmp) / "tinytouch-verify"
-            verifier.write_text("")
-            with mock.patch.object(tt, "VERIFIER", str(verifier)), \
-                    mock.patch.object(tt.os, "geteuid", lambda: 0), \
-                    mock.patch.object(tt.os, "execvp") as execvp, \
-                    mock.patch.object(tt.os, "execv") as execv:
-                self.assertEqual(self.run_cli("pair", "--user", "someone", device=False), 1)
-        self.assertIn("not as root", self.err)
-        execvp.assert_not_called()
-        execv.assert_not_called()
-
-    def test_refuses_without_the_installed_verifier(self):
-        with mock.patch.object(tt, "VERIFIER", "/nonexistent/tinytouch-verify"), \
-                mock.patch.object(tt.os, "geteuid", lambda: 1000), \
-                mock.patch.object(tt.os, "execvp") as execvp:
-            self.assertEqual(self.run_cli("pair", "--user", "someone", device=False), 1)
-        self.assertIn("never from this checkout", self.err)
-        execvp.assert_not_called()
+    def test_refusals_never_call_sudo(self):
+        busy = new_state(piv="ready", fingers=dict(ONE))
+        FakeDevice(busy)
+        self.addCleanup(ts.Port(busy.paths[0]).close)  # another program holds the port
+        auto_type = new_state(piv="ready", fingers=dict(ONE))
+        auto_type.values["piv_auto_type"] = 1
+        cases = {
+            "not as root": dict(uid=0),
+            "never from this checkout": dict(verifier=False),
+            "no tinyTouch": dict(device=False),
+            "in use by another program": dict(state=busy, device=False),
+            "piv_auto_type=1": dict(state=auto_type),
+            "piv=unconfigured": dict(state=new_state(fingers=dict(ONE))),
+            "no finger is enrolled": dict(state=new_state(piv="ready")),
+        }
+        for text, case in cases.items():
+            with self.subTest(text):
+                self.assertEqual(self.pair(**case), 1)
+                self.assertIn(text, self.err)
+                self.execvp.assert_not_called()
 
     def test_user_is_required(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
