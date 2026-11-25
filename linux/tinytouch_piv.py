@@ -7,7 +7,7 @@ an enrolled finger touches the sensor, checks the signature against the public k
 the user, and checks that the card's window was a touch's (see await_touch). Exit 0 means
 verified; any other exit sends PAM on to the password.
 
-    tinytouch-verify [--timeout S]          from PAM: wait S seconds (0: until PAM goes away)
+    tinytouch-verify [--timeout S]          from PAM: wait for a touch (S s; 0: until PAM goes away)
     tinytouch-verify --enrol --user NAME    as root: pair the attached tinyTouch with NAME
     tinytouch-verify --back-up FILE...      as root: save copies in a new backup folder
 
@@ -110,7 +110,8 @@ TRUSTED_UID = 0
 POLL = 0.25  # seconds between challenges: about four a second within the firmware's 10 s window
 READER_POLL = 0.25  # seconds between looks for the reader while pcscd brings it up
 READER_WAIT = 2.0  # pcscd runs --auto-exit, so it often starts cold for this call
-DEFAULT_TIMEOUT = 10.0  # seconds, when the PAM line gives no --timeout
+DEFAULT_TIMEOUT = 10.0  # seconds: the touch wait, set only here (sudo's and polkit's lines give no
+#                         --timeout; a test keeps it so)
 WATCHDOG_MARGIN = 5  # seconds the watchdog allows past the wait before it kills the verifier
 ENROL_TIMEOUT = 30.0
 # --timeout 0, resident: listening until PAM goes away (the lock screen).

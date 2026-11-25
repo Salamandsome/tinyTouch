@@ -131,9 +131,9 @@ class PamTextTest(unittest.TestCase):
                     continue
                 with self.subTest(service=name):
                     command = line.split()[line.split().index(str(tp.INSTALLED)):]
-                    self.assertEqual(command[1], "--timeout")
-                    tp.timeout_value(command[2])
-                    self.assertEqual(len(command), 3)
+                    # The touch wait is the verifier's DEFAULT_TIMEOUT, set nowhere else; a line
+                    # gives only --timeout 0, which is not a wait but the lock screen's listener.
+                    self.assertIn(command[1:], ([], ["--timeout", "0"]))
 
 
 class PathTest(unittest.TestCase):
@@ -168,7 +168,8 @@ class TextTest(unittest.TestCase):
         self.assertEqual(found, [str(tp.WATCHDOG_MARGIN)])
 
     def test_named_constants_are_quoted_with_their_values(self):
-        for text in (f"After {tp.BAD_CAP} signatures", f"within {tp.READER_WAIT:g} seconds"):
+        for text in (f"After {tp.BAD_CAP} signatures", f"within {tp.READER_WAIT:g} seconds",
+                     f"the touch wait is {tp.DEFAULT_TIMEOUT:g} seconds"):
             with self.subTest(text=text):
                 self.assertIn(text, README)
 

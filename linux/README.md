@@ -156,7 +156,7 @@ folder (below), under `keys/`. After a factory reset the device has new keys: pa
 
 To try it without touching PAM (exit status 0 means verified):
 
-    sudo env PAM_TYPE=auth PAM_USER="$USER" PAM_SERVICE=tinytouch-test /usr/local/lib/tinytouch/tinytouch-verify --timeout 10; echo $status
+    sudo env PAM_TYPE=auth PAM_USER="$USER" PAM_SERVICE=tinytouch-test /usr/local/lib/tinytouch/tinytouch-verify; echo $status
 
 (`$?` instead of `$status` in bash.)
 
@@ -188,20 +188,22 @@ does nothing if the file already runs the verifier; `grep` then shows the lines 
 These two lines:
 
     auth		requisite	pam_faillock.so preauth
-    auth		sufficient	pam_exec.so quiet quiet_log stdout seteuid /usr/local/lib/tinytouch/tinytouch-verify --timeout 10
+    auth		sufficient	pam_exec.so quiet quiet_log stdout seteuid /usr/local/lib/tinytouch/tinytouch-verify
 
 `requisite pam_faillock.so preauth` makes a locked-out user (as many wrong passwords in a row as
 faillock's `deny`, in `/etc/security/faillock.conf`) fail before the touch is offered.
 `sufficient pam_exec.so` lets a verified touch complete the authentication; any other outcome
 goes on to the password. `quiet_log` keeps `pam_exec` from logging each fallback to the password
-as an error. `--timeout` is the touch wait in seconds: the one place it is set.
+as an error. The line sets no wait: the touch wait is 10 seconds, for sudo and polkit alike,
+set in one place, `DEFAULT_TIMEOUT` in `linux/tinytouch_piv.py`. To change it, edit that value
+and install the verifier again.
 
 ### What happens
 
 - With the device plugged in and paired, `sudo` shows
   `Touch tinyTouch to approve sudo, or press Enter for password.` A touch with an enrolled finger
-  approves the command. Enter goes straight to the password prompt. When the wait set by
-  `--timeout` on the PAM line ends without either, the password prompt appears. Ctrl-C takes
+  approves the command. Enter goes straight to the password prompt. When the touch wait
+  ends without either, the password prompt appears. Ctrl-C takes
   effect only once the touch wait has ended:
   `pam_exec` runs the verifier detached from the terminal, and sudo acts on the interrupt after
   PAM returns. Press Enter to skip the wait. Anything typed while the touch line is shown is not
@@ -300,7 +302,7 @@ exists, and installs nothing unless `linux/pam/polkit-1` could be read and its l
 `diff` shows the two added lines:
 
     auth       requisite    pam_faillock.so preauth
-    auth       sufficient   pam_exec.so quiet quiet_log stdout /usr/local/lib/tinytouch/tinytouch-verify --timeout 10
+    auth       sufficient   pam_exec.so quiet quiet_log stdout /usr/local/lib/tinytouch/tinytouch-verify
 
 They work as in sudo's file. There is no `seteuid`: polkit's helper runs PAM as root.
 
@@ -308,8 +310,8 @@ They work as in sudo's file. There is no `seteuid`: polkit's helper runs PAM as 
 
 - With the device plugged in and paired, the dialog's message reads
   `Touch tinyTouch or enter password to continue.`, and the password field is
-  ready. A touch approves the action and the dialog closes. When the wait set by the line's
-  `--timeout` ends without a touch, the message becomes `Touch timed out. Enter password.`
+  ready. A touch approves the action and the dialog closes. When the touch wait ends
+  without a touch, the message becomes `Touch timed out. Enter password.`
   and the password works; if the touch fails some other way (the device unplugged during the
   wait, a signature that does not check out), it becomes
   `Touch failed. Enter password.` The dialog shows one message at a time.
