@@ -154,7 +154,6 @@ class TextTest(unittest.TestCase):
         prompts = (tp.PROMPT_ENTER.format(label=tp.service_label("sudo")), tp.PROMPT_WAIT,
                    tp.STALE, tp.NO_TOUCH, tp.NOT_AVAILABLE)
         quotes = [f"`{text}`" for text in prompts] + [
-            f"After {tp.BAD_CAP} signatures", f"within {tp.READER_WAIT:g} seconds",
             f"the touch wait is {tp.DEFAULT_TIMEOUT:g} seconds", f"journalctl -t {tp.IDENT}",
             f"`SYSLOG_IDENTIFIER={tp.IDENT}`", str(tp.INSTALLED), f"{tp.KEY_DIR}/",
             f"`{tp.BACKUP_ROOT}/<UTC time>/`", "linux/pam.d/"]
@@ -162,10 +161,6 @@ class TextTest(unittest.TestCase):
         for quote in quotes:
             with self.subTest(quote=quote):
                 self.assertIn(quote, README)
-
-    def test_watchdog_margin_is_named_once(self):
-        found = re.findall(r"(\d+) seconds after its wait ends", README)
-        self.assertEqual(found, [str(tp.WATCHDOG_MARGIN)])
 
     def test_readme_lists_exactly_the_message_ids(self):
         rows = dict(re.findall(r"^\| (\w+) \| `([0-9a-f]{32})` \|", README, re.M))

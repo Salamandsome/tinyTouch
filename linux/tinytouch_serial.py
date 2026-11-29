@@ -44,8 +44,8 @@ def gone(path: str, exc: OSError) -> DeviceError | OSError:
 
 
 def find_ports(sys_root: Path = Path("/sys")) -> list[str]:
-    """Serial nodes of attached tinyTouch units. 303a:4001 is Espressif's default ID, so the
-    manufacturer and product strings are matched too."""
+    """Serial nodes of attached tinyTouch units. The firmware uses a generic Espressif ID, so
+    the manufacturer and product strings are matched too."""
     ports = []
     for tty in sorted((sys_root / "class" / "tty").glob("ttyACM*")):
         usb_device = (tty / "device").resolve().parent
@@ -112,7 +112,7 @@ class Port:
             attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL | termios.HUPCL
             attrs[4] = attrs[5] = termios.B115200
             termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
-            # The firmware answers only while DTR is asserted; upstream also drops RTS.
+            # The firmware writes only while the host holds the port open (DTR); upstream also drops RTS.
             for request, line in ((termios.TIOCMBIS, termios.TIOCM_DTR),
                                   (termios.TIOCMBIC, termios.TIOCM_RTS)):
                 try:

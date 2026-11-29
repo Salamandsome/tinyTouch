@@ -24,8 +24,9 @@ CREATE_TIMEOUT = 90.0  # two RSA-2048 keys; upstream allows 45 s
 RETURN_TIMEOUT = 60.0
 FINGERS, VIEWS, TEMPLATE_LIMIT = 10, 4, 40  # finger_profiles.h
 VIEW_NAMES = ("left edge", "right edge", "top", "center")  # upstream ENROLLMENT_VIEWS
+# piv_touch is the saved setting; piv_touch_active is the mode the firmware read at boot.
 CHECKS = (("protocol", "6"), ("mode", "piv"), ("piv_auto_type", "0"), ("piv_touch", "off"),
-          ("ota", "idle"), ("sensor", "ready"))
+          ("piv_touch_active", "off"), ("ota", "idle"), ("sensor", "ready"))
 PAIR_CHECKS = CHECKS + (("piv", "ready"),)
 SUMMARY = ("firmware", "build", "protocol", "mode", "piv", "sensor", "fingerprints", "ota",
            "piv_auto_type", "piv_touch", "piv_visible")

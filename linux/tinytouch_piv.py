@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """tinyTouch fingerprint verifier for PAM, and pairing of a user with the attached tinyTouch.
 
-`pam_exec ... stdout seteuid` runs this once per authentication. It asks the tinyTouch's PIV card
+`pam_exec ... stdout` runs this once per authentication. It asks the tinyTouch's PIV card
 to sign a fresh challenge with its 9A key, which the firmware allows only for a few seconds after
 an enrolled finger touches the sensor, checks the signature against the user's enrolled key, and
 checks that the window was a touch's (challenge). Exit 0 means verified; any other exit sends PAM
@@ -77,7 +77,7 @@ from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm  # no
 from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import padding, rsa  # noqa: E402
 
-# Exit codes; pam_exec turns every one but 0 into a failure, and the PAM line is `sufficient`.
+# Exit codes; pam_exec turns every one but 0 into a failure.
 OK, PASSWORD, ABSENT, NO_KEY, CONFIG, BAD_SIGNATURE, INTERNAL = 0, 1, 2, 3, 4, 5, 70
 RESULTS = {OK: "ok", PASSWORD: "password", ABSENT: "absent", NO_KEY: "no_key",
            CONFIG: "config", BAD_SIGNATURE: "bad_signature", INTERNAL: "internal"}
@@ -100,8 +100,8 @@ TRUSTED_ROOT = Path("/")  # every directory from here down to a trusted file is 
 TRUSTED_UID = 0
 POLL = 0.25  # seconds between challenges: about four a second within the firmware's 10 s window
 READER_POLL = 0.25  # seconds between looks for the reader while pcscd brings it up
-READER_WAIT = 2.0  # pcscd runs --auto-exit, so it often starts cold for this call
-DEFAULT_TIMEOUT = 10.0  # seconds; the PAM lines give no --timeout (a test keeps it so)
+READER_WAIT = 2.0  # seconds to wait for pcscd, and for a reader that is busy or coming up
+DEFAULT_TIMEOUT = 10.0  # seconds; sudo's and polkit's PAM lines give no --timeout (a test keeps it so)
 WATCHDOG_MARGIN = 5  # seconds the watchdog allows past the wait before it kills the verifier
 ENROL_TIMEOUT = 30.0
 # --timeout 0, resident: listening until PAM goes away (the lock screen).
@@ -125,14 +125,13 @@ SELECT = bytes([0x00, 0xA4, 0x04, 0x00, len(PIV_AID)]) + PIV_AID
 GET_CERT_9A = bytes.fromhex("00cb3fff055c035fc10500")  # GET DATA 5FC105, Le 256
 SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
 SIGNED_HEADER = bytes.fromhex("7c82010482820100")  # 7C{82 <256-byte signature>}
-REFUSED, DONE = 0x6982, 0x9000  # no touch window open; success
+REFUSED, DONE = 0x6982, 0x9000  # no touch window open, or this slot's operation is used; success
 SLOT_9A, SLOT_9D = 0x9A, 0x9D  # PIV authentication; key management (piv.c, both RSA-2048)
 MAX_GET_RESPONSE = 8
 CERT_LIMIT, SIGNED_LIMIT = 4096, 512
 KEY_FILE_LIMIT = 65536
 PEM_BLOCK = re.compile(rb"-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----")
 # What the user is shown (pam_exec passes each line to the application).
-PROMPT = "Touch tinyTouch to approve {label}."
 PROMPT_ENTER = "Touch tinyTouch to approve {label}, or press Enter for password."
 PROMPT_WAIT = "Touch tinyTouch or enter password to continue."
 PAIR_PROMPT = "Touch tinyTouch to pair it with {user}."
@@ -180,7 +179,7 @@ class NotFound(Exception):
 
 # Events: one journal entry each, with a fixed MESSAGE_ID per kind (a tray matches IDs, not
 # text), the event's key=value line as MESSAGE and each value as a TINYTOUCH_<KEY> field; the
-# syslog line alone if the journal cannot be reached. Never the nonce, the signature or a key.
+# syslog line alone if the journal call fails. Never the nonce, the signature or a key.
 MESSAGE_IDS = {
     "waiting": "1ec68ffaa9ba47968cdeb372a343db0a",  # the prompt is shown; resident: listening
     "paused": "2b2a629d3f42442ab45e63dbd124e147",  # resident: listening stopped until it can resume
@@ -232,7 +231,7 @@ def on_term(signum, frame) -> None:
 
 
 def guard(timeout: float, resident: bool = False) -> None:
-    """Make sure the verifier can never hold PAM up. Dispositions and masks survive exec, so
+    """Make sure the verifier can never hold PAM up. Ignored signals and the mask survive exec, so
     SIGALRM is reset and unblocked before the `alarm` that kills a verifier stuck in the
     smart-card library (resident: the HEARTBEAT, re-armed every loop). PAM's death sends SIGTERM,
     which unwinds through the `finally` blocks (the tty's echo comes back); an orphan would take
@@ -386,7 +385,7 @@ def faillock_gate(user: str):
 
 def locality() -> str:
     """"local", "remote" or "remote_error": a touch at the desk must not approve a remote
-    (SSH) session's request, as for pam_fprintd. Outside any session counts as local (polkit's
+    (SSH) session's request. Outside any session counts as local (polkit's
     helper and the lock screen run there, but so do tmux panes: best-effort); an error as
     remote."""
     try:
@@ -636,7 +635,7 @@ class Card:
         if rc == scard.SCARD_S_SUCCESS:
             return
         if rc == scard.SCARD_W_RESET_CARD and self.share == scard.SCARD_SHARE_SHARED:
-            self.reset = True  # pcscd resets the card when a holder dies
+            self.reset = True  # pcscd resets the card when a client dies holding a transaction
             raise Retry()
         if rc == scard.SCARD_E_SHARING_VIOLATION:
             raise Retry()
@@ -1113,13 +1112,8 @@ def service_label(service: str) -> str:
     return service if re.fullmatch(r"[A-Za-z0-9._-]{1,32}", service) else "this request"
 
 
-def prompt_text(service: str, tty: bool, timeout: float) -> str:
-    label = service_label(service)
-    if tty:
-        return PROMPT_ENTER.format(label=label)
-    if timeout:
-        return PROMPT_WAIT
-    return PROMPT.format(label=label)
+def prompt_text(service: str, tty: bool) -> str:
+    return PROMPT_ENTER.format(label=service_label(service)) if tty else PROMPT_WAIT
 
 
 def result_priority(code: int) -> int:
@@ -1152,11 +1146,11 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
     if not timeout and not is_trusted(PAM_CONFDIR / FAILLOCK_SERVICE, 0o644):
         return finish(CONFIG, "faillock_file")
     tty = open_tty(tty_path, user) if tty_path and timeout else None
-    prompt = Prompt(prompt_text(service, tty is not None, timeout), closing=tty is None,
+    prompt = Prompt(prompt_text(service, tty is not None), closing=tty is None,
                     shown=lambda: log("waiting", syslog.LOG_INFO, **fields, event="waiting",
                                       timeout=f"{timeout:g}"))
     try:
-        # sudo without a terminal (sudo -n, a script) must not wait and take the next touch.
+        # sudo without a terminal (cron, a service) must not wait and take the next touch.
         if service == "sudo" and tty is None and timeout:
             return finish(PASSWORD, "no_tty")
         try:

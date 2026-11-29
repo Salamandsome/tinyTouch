@@ -1,4 +1,4 @@
-"""A pseudo-terminal stand-in for the serial console of firmware 0.1.34.
+"""A pseudo-terminal stand-in for the firmware's serial console.
 
 Reply lines follow firmware/tiny_touch_unified/main/config_console.c; enrollment events follow
 fingerprint.c fingerprint_enroll_finger; OTA follows firmware_update.c.
@@ -52,7 +52,7 @@ def new_state(**changes):
                 "led_idle_color": 1, "led_success_color": 2, "led_failure_color": 4,
                 "led_idle_end_color": 1, "led_idle_effect": 3, "led_idle_cycles": 0,
                 "led_feedback_ms": 350, "piv_auto_type": 0, "piv_delay_ms": 50},
-        piv_touch="off", authorized=False, commands=[], paths=[],
+        piv_touch="off", piv_touch_active="off", authorized=False, commands=[], paths=[],
         auth_reply="OK AUTH",
         # Enrollment: stop after this many views and wait (None: run to the end); with
         # interrupt, raise KeyboardInterrupt in the main thread as Ctrl-C would.
@@ -131,12 +131,12 @@ class FakeDevice(threading.Thread):
                 "touch_cooldown_ms=%d led_idle_color=%d led_success_color=%d "
                 "led_failure_color=%d led_idle_end_color=%d led_idle_effect=%d led_idle_cycles=%d "
                 "led_feedback_ms=%d piv_auto_type=%d led_control=manual led_sync=synced "
-                "piv_touch=%s piv_touch_active=off piv_visible=yes piv_delay_ms=%d" % (
+                "piv_touch=%s piv_touch_active=%s piv_visible=yes piv_delay_ms=%d" % (
                     s.protocol, s.firmware, s.mode, s.piv, s.sensor, self.views(), s.ota, s.led, v["typing_delay_ms"],
                     v["submit_enter"], v["touch_cooldown_ms"], v["led_idle_color"],
                     v["led_success_color"], v["led_failure_color"], v["led_idle_end_color"],
                     v["led_idle_effect"], v["led_idle_cycles"], v["led_feedback_ms"],
-                    v["piv_auto_type"], s.piv_touch, v["piv_delay_ms"]))
+                    v["piv_auto_type"], s.piv_touch, s.piv_touch_active, v["piv_delay_ms"]))
 
     def locked(self):
         if not self.state.authorized:

@@ -79,6 +79,7 @@ class FakeCard:
         self.cert = self_signed(self.key) if cert is None else cert
         self.window: Window | None = None
         self.chain = b""
+        self.chain_of = None  # (INS, P1, P2) of the chain being received
         self.pending = b""
         self.ga_count = 0
         # GA number -> "touch" | "auth" (that window opens just before it runs) or a hook(card)
@@ -115,10 +116,12 @@ class FakeCard:
         if ins != 0xC0:
             self.pending = b""
         body = apdu[5:5 + apdu[4]]
+        if tuple(apdu[1:4]) != self.chain_of:
+            self.chain = b""  # a chain is dropped unless the next command continues it
         if apdu[0] == 0x10:
-            self.chain += body
+            self.chain, self.chain_of = self.chain + body, tuple(apdu[1:4])
             return sw(0x9000)
-        data, self.chain = self.chain + body, b""
+        data, self.chain, self.chain_of = self.chain + body, b"", None
         if ins == 0xA4:
             if self.select_failures > 0:
                 self.select_failures -= 1
@@ -181,7 +184,9 @@ class FakeCard:
     def _general_authenticate(self, p2: int, data: bytes) -> bytes:
         """handle_general_authenticate on the verifier's 7C{82 00, 81 <256 bytes>}. The accounting
         is piv.c's: a slot already used is refused only without repeats, and the window closes
-        when no operation is left or, without repeats, when both slots are used."""
+        when no operation is left or, without repeats, when both slots are used. Not modelled:
+        the firmware spends the window before it checks the challenge's length; this card
+        answers 6A80 to anything but a full-size challenge and spends nothing."""
         if data[:10] != GA_TEMPLATE or len(data) != 266:
             return sw(0x6A80)
         challenge = data[10:]
@@ -219,8 +224,8 @@ class Handle:
 
 
 class FakeScard:
-    """Module-shaped: the verifier calls these as scard.SCardX(...). It answers as pcsc-lite
-    2.5.3's client library and pcscd do (winscard_clnt.c, winscard.c, readerfactory.c,
+    """Module-shaped: the verifier calls these as scard.SCardX(...). It answers as pcsc-lite's
+    client library and pcscd do (winscard_clnt.c, winscard.c, readerfactory.c,
     winscard_msg.c):
 
     - an exclusive handle refuses every other connection, and an exclusive connection is refused
@@ -229,10 +234,13 @@ class FakeScard:
       SCardBeginTransaction wait until it ends: the client library polls and never returns a
       sharing violation from SCardBeginTransaction;
     - after pcscd restarts (restart), every call on an old context or handle fails as the
-      closed socket does, SCARD_F_COMM_ERROR (or SCARD_E_NO_SERVICE when the write fails);
+      closed socket does: SCARD_E_NO_SERVICE when the write fails (the usual case for an idle
+      client), else SCARD_F_COMM_ERROR;
       SCARD_E_INVALID_HANDLE is only for a context or handle the client never had or released;
     - a handle whose reader went away (unplug) gets SCARD_E_INVALID_VALUE, as pcscd finds no
-      reader for it; plug brings a reader back, under a new name if given;
+      reader for it; plug brings a reader back, under a new name if given, and the card with
+      no window, chain or pending reply (the firmware clears them whenever it re-enumerates,
+      which it also does on every wake from suspend);
     - pcscd refusing a client (its polkit check) closes the socket: SCardEstablishContext fails
       (refuse_contexts); a refused connection is SCARD_W_SECURITY_VIOLATION (refuse_connects).
     """
@@ -262,7 +270,7 @@ class FakeScard:
     def __init__(self, cards: dict[str, FakeCard] | None = None):
         self.cards = {"tinyTouch 00 00": FakeCard()} if cards is None else cards
         self.lock = threading.Lock()
-        self.hidden_polls = 0  # status-change waits before the readers show (cold pcscd)
+        self.hidden_polls = 0  # status-change waits before the reader shows (just plugged in)
         self.reset_at: set[int] = set()  # transmit numbers answered with SCARD_W_RESET_CARD
         self.locked_until = 0.0  # another client's transaction holds the card until then
         self.removed_at: int | None = None  # transmit number from which the card is gone
@@ -286,7 +294,7 @@ class FakeScard:
         self.next_handle = 100
         self.next_context = 0
         self.dead_contexts: set[int] = set()  # contexts lost to a restart
-        self.dead_error = self.SCARD_F_COMM_ERROR
+        self.dead_error = self.SCARD_E_NO_SERVICE
 
     @property
     def card(self) -> FakeCard:
@@ -321,7 +329,7 @@ class FakeScard:
     def restart(self, error: int | None = None) -> None:
         """pcscd restarts: every context and handle it knew is gone, and the client library's
         calls on them fail as the closed socket does."""
-        self.dead_error = error or self.SCARD_F_COMM_ERROR
+        self.dead_error = error or self.SCARD_E_NO_SERVICE
         self.dead_contexts |= self.live
         self.live.clear()
         for x in self.handles.values():
@@ -346,6 +354,7 @@ class FakeScard:
         return card
 
     def plug(self, card: FakeCard, name: str = "tinyTouch 01 00") -> None:
+        card.window, card.chain, card.chain_of, card.pending = None, b"", None, b""
         self.cards[name] = card
 
     def handle_error(self, handle):

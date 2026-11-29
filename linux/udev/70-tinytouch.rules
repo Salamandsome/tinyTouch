@@ -1,6 +1,6 @@
 # tinyTouch, stock firmware: USB 303a:4001, manufacturer and product "tinyTouch".
-# 303a:4001 is Espressif's TinyUSB default ID, so the strings are matched too.
-# Numbered below 73 so systemd-logind's uaccess pass sees the tag. The device's USB power
+# The firmware uses a generic Espressif ID, so the strings are matched too.
+# Numbered below 73 so udev's uaccess pass (73-seat-late.rules) sees the tag. The device's USB power
 # setting is in 93-tinytouch-power.rules, which must run after ccid's 92 rule.
 
 ACTION=="remove", GOTO="tinytouch_end"

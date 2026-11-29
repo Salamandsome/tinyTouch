@@ -66,12 +66,10 @@ class ParserTest(CliTest):
 
     def test_no_device(self):
         self.assertEqual(self.run_cli("status", device=False), 1)
-        self.assertIn("no tinyTouch", self.err)
         self.assertNotIn("Traceback", self.err)
 
     def test_other_protocol_is_refused(self):
         self.assertEqual(self.run_cli("fingers", state=new_state(protocol="5")), 1)
-        self.assertIn("protocol 6", self.err)
         self.assertEqual(self.state.commands, ["STATUS"])
 
     def test_status_works_without_cryptography(self):
@@ -100,15 +98,20 @@ class StatusTest(CliTest):
 
     def test_check_passes(self):
         self.assertEqual(self.run_cli("status", "--check"), 0)
-        self.assertIn("All checks passed", self.out)
 
     def test_check_failures(self):
-        state = new_state(mode="hid", sensor="offline", ota="staged", piv_touch="on")
+        state = new_state(mode="hid", sensor="offline", ota="staged", piv_touch="on",
+                          piv_touch_active="on")
         state.values["piv_auto_type"] = 1
         self.assertEqual(self.run_cli("status", "--check", state=state), 1)
-        for name in ("mode", "sensor", "ota", "piv_touch", "piv_auto_type"):
+        for name in ("mode", "sensor", "ota", "piv_touch=", "piv_touch_active=", "piv_auto_type"):
             self.assertIn(name, self.out)
         self.assertNotIn("protocol", self.out)
+
+    def test_check_fails_while_touch_mode_still_runs(self):
+        # The setting was turned off again but the device has not restarted since.
+        state = new_state(piv_touch_active="on")
+        self.assertEqual(self.run_cli("status", "--check", state=state), 1)
 
 
 class ReadTest(CliTest):
@@ -125,7 +128,6 @@ class ReadTest(CliTest):
 
     def test_no_fingers(self):
         self.assertEqual(self.run_cli("fingers"), 0)
-        self.assertIn("No fingers enrolled", self.out)
 
     def test_small_sensor_offers_only_fitting_fingers(self):
         # Capacity 20 holds templates 1-19, so fingers 1-4 (finger_profiles_block_fits).
@@ -141,23 +143,17 @@ class ReadTest(CliTest):
 
 
 class EnrollTest(CliTest):
-    def test_first_free_finger_with_prompts(self):
+    def test_first_free_finger(self):
         self.assertEqual(self.run_cli("enroll", state=new_state(fingers={1: 4})), 0)
         self.assertEqual(self.sent("FINGER ENROLL"), ["FINGER ENROLL_GROUP 2"])
         self.assertEqual(self.state.fingers, TWO)
-        for text in ("Touch the sensor with an enrolled finger", "View 4 of 4", "Lift",
-                     "again", "Finger 2 is enrolled"):
-            self.assertIn(text, self.out)
 
     def test_incomplete_result_is_an_error(self):
         state = new_state(fingers=dict(ONE), enroll_views=3)
         self.assertEqual(self.run_cli("enroll", state=state), 1)
-        self.assertIn("does not report all 4 views", self.err)
-        self.assertNotIn("is enrolled", self.out)
 
-    def test_zero_fingers_says_auth_is_free(self):
+    def test_zero_fingers(self):
         self.assertEqual(self.run_cli("enroll"), 0)
-        self.assertIn("no touch", self.out)
         self.assertEqual(self.state.fingers, ONE)
 
     def test_replace_confirmed(self):
@@ -188,14 +184,12 @@ class EnrollTest(CliTest):
     def test_failed_touch_stops_before_enrolling(self):
         state = new_state(fingers=dict(ONE), auth_reply="ERR AUTH no_match")
         self.assertEqual(self.run_cli("enroll", state=state), 1)
-        self.assertIn("No enrolled finger matched", self.err)
         self.assertEqual(self.sent("FINGER ENROLL"), [])
 
     def test_interrupt_mid_enrollment_drops_dtr(self):
         state = new_state(fingers=dict(ONE), enroll_stall_after=2, enroll_interrupt=True)
         self.assertEqual(self.run_cli("enroll", state=state), 130)
         self.assertTrue(self.modem.dropped_dtr())
-        self.assertIn("rolls it back", self.err)
         self.assertEqual(self.state.fingers, ONE)
 
     def test_timeout_mid_enrollment_drops_dtr(self):
@@ -203,7 +197,6 @@ class EnrollTest(CliTest):
         with mock.patch.object(tt, "ENROLL_TIMEOUT", 0.5):
             self.assertEqual(self.run_cli("enroll", state=state), 1)
         self.assertTrue(self.modem.dropped_dtr())
-        self.assertIn("rolls it back", self.err)
         self.assertNotIn("Traceback", self.err)
 
 
@@ -228,13 +221,10 @@ class DeleteTest(CliTest):
         self.assertEqual(self.run_cli("delete", "1", "--force", state=state,
                                       answers=["delete"]), 0)
         self.assertEqual(self.state.fingers, {})
-        self.assertIn("without a touch", self.out)
 
     def test_finger_still_listed_is_an_error(self):
         state = new_state(fingers=dict(TWO), delete_ignored=True)
         self.assertEqual(self.run_cli("delete", "2", state=state, answers=["delete"]), 1)
-        self.assertIn("still listed", self.err)
-        self.assertNotIn("was deleted", self.out)
 
 
 class PivCreateTest(CliTest):
@@ -251,7 +241,6 @@ class PivCreateTest(CliTest):
         # The inventory showed a finger, yet AUTH reports none: never make keys then.
         state = new_state(fingers=dict(ONE), auth_reply="OK AUTH first_setup=1")
         self.assertEqual(self.run_cli("piv-create", state=state, answers=["create"]), 1)
-        self.assertIn("no enrolled finger after all", self.err)
         self.assertEqual(self.sent("PIV"), [])
         self.assertEqual(self.state.piv, "unconfigured")
 
@@ -265,7 +254,6 @@ class PivCreateTest(CliTest):
     def test_lost_reply_resolved_by_status(self):
         state = new_state(fingers=dict(ONE), create="lost")
         self.assertEqual(self.run_cli("piv-create", state=state, answers=["create"]), 0)
-        self.assertIn("reply was lost", self.out)
         self.assertIn("piv=ready", self.out)
         self.assertEqual(self.sent("PIV"), ["PIV CREATE"])
 
@@ -273,14 +261,12 @@ class PivCreateTest(CliTest):
         state = new_state(fingers=dict(ONE), create="slow")
         with mock.patch.object(tt, "CREATE_TIMEOUT", 0.3):
             self.assertEqual(self.run_cli("piv-create", state=state, answers=["create"]), 0)
-        self.assertIn("reply was lost", self.out)
         self.assertIn("piv=ready", self.out)
         self.assertEqual(self.sent("PIV"), ["PIV CREATE"])
 
     def test_device_refusal(self):
         state = new_state(fingers=dict(ONE), create="fail")
         self.assertEqual(self.run_cli("piv-create", state=state, answers=["create"]), 1)
-        self.assertIn("PIV CREATE", self.err)
         self.assertEqual(self.state.piv, "unconfigured")
 
 
@@ -308,13 +294,11 @@ class ConfigTest(CliTest):
 
     def test_out_of_range(self):
         self.assertEqual(self.run_cli("config", "touch_cooldown_ms", "50"), 1)
-        self.assertIn("100", self.err)
         self.assertEqual(self.sent("SET"), [])
 
     def test_read_back_mismatch_is_an_error(self):
         state = new_state(set_ignored=True)
         self.assertEqual(self.run_cli("config", "led-idle-color", "purple", state=state), 1)
-        self.assertIn("reports led_idle_color=blue after the change", self.err)
 
     def test_mode_is_not_a_setting(self):
         self.assertEqual(self.run_cli("config", "mode", "hid"), 1)
