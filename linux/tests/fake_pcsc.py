@@ -22,6 +22,8 @@ PIV_AID = bytes.fromhex("a00000030800001000")
 PIV_AID_VERSIONED = bytes.fromhex("a000000308000010000100")
 FCI = bytes.fromhex("6111" "4f0600001000" "0100" "7907" "4f05a000000308")
 GA_TEMPLATE = bytes.fromhex("7c820106" "8200" "81820100")  # then the 256-byte challenge
+TOUCH_WINDOW = (10.0, 2)  # seconds, operations: piv.c piv_note_user_presence
+AUTH_WINDOW = (30.0, 8)  # piv.c piv_note_configuration_presence
 
 _keys: list = []
 
@@ -104,10 +106,10 @@ class FakeCard:
 
     # Presence, as touch_pin_hid.c handle_fingerprint_match and config_console.c authorize.
     def touch(self) -> None:
-        self.window = Window(10.0, 2, False)
+        self.window = Window(*TOUCH_WINDOW, False)
 
     def auth(self) -> None:
-        self.window = Window(30.0, 8, True)
+        self.window = Window(*AUTH_WINDOW, True)
 
     def process(self, apdu: bytes) -> bytes:
         """piv_handle_apdu_locked, for the short APDUs the verifier sends: SELECT, GET DATA,

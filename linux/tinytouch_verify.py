@@ -14,29 +14,11 @@ import sys
 PR_SET_PDEATHSIG, PR_SET_DUMPABLE = 1, 4
 
 
-def listener_argv(argv: list[str]) -> bool:
-    """Whether `argv` asks for --timeout 0 (the last --timeout counts, as for argparse)."""
-    value = None
-    for at, arg in enumerate(argv):
-        if arg == "--timeout" and at + 1 < len(argv):
-            value = argv[at + 1]
-        elif arg.startswith("--timeout="):
-            value = arg.partition("=")[2]
-    try:
-        return value is not None and float(value) == 0
-    except ValueError:
-        return False
-
-
-def isolate(argv: list[str] | None = None) -> dict:
+def isolate() -> dict:
     """The first thing the program does. pam_exec's `stdout` joins stderr to the pipe it shows
     the user, so fd 2 goes to /dev/null before a traceback can reach it. The environment is
     emptied before any library reads it (libpcsclite honors PCSCLITE_CSOCK_NAME, OpenSSL
-    OPENSSL_CONF) and returned for the PAM_* values. A listener stops being dumpable here, before
-    the slow imports; guard() sets it again once the arguments are parsed."""
-    if listener_argv(sys.argv[1:] if argv is None else argv):
-        import ctypes
-        ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+    OPENSSL_CONF) and returned for the PAM_* values."""
     try:
         null = os.open(os.devnull, os.O_WRONLY)
         os.dup2(null, 2)
@@ -57,7 +39,6 @@ if __name__ == "__main__":
 import argparse  # noqa: E402
 import contextlib  # noqa: E402
 import ctypes  # noqa: E402
-import datetime  # noqa: E402
 import errno  # noqa: E402
 import hashlib  # noqa: E402
 import math  # noqa: E402
@@ -89,7 +70,6 @@ IDENT = INSTALLED.name
 # Where the verifier looks; tests point these at temporary copies.
 SYS_ROOT = Path("/sys")
 KEY_DIR = Path("/etc/tinytouch/keys")
-BACKUP_ROOT = Path("/var/lib/tinytouch/backup")
 DEV = "/dev"
 SELF = Path(__file__)
 # The verifier's own PAM directory, linux/pam.d installed beside it, root-owned like it: the
@@ -117,7 +97,7 @@ geteuid = os.geteuid
 getppid = os.getppid
 alarm = signal.alarm
 
-VENDOR, PRODUCT, NAME = "303a", "4001", "tinyTouch"  # as tinytouch_serial.find_ports
+VENDOR, PRODUCT, NAME = "303a", "4001", "tinyTouch"  # as tinytouch.py; a test compares them
 USER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 
 PIV_AID = bytes.fromhex("a00000030800001000")  # piv.c PIV_AID
@@ -178,8 +158,8 @@ class NotFound(Exception):
 
 
 # Events: one journal entry each, with a fixed MESSAGE_ID per kind (a tray matches IDs, not
-# text), the event's key=value line as MESSAGE and each value as a TINYTOUCH_<KEY> field; the
-# syslog line alone if the journal call fails. Never the nonce, the signature or a key.
+# text), the event's key=value line as MESSAGE and each value as a TINYTOUCH_<KEY> field.
+# Never the nonce, the signature or a key.
 MESSAGE_IDS = {
     "waiting": "1ec68ffaa9ba47968cdeb372a343db0a",  # the prompt is shown; listener: listening
     "paused": "2b2a629d3f42442ab45e63dbd124e147",  # listener: listening stopped until it can resume
@@ -189,11 +169,6 @@ MESSAGE_IDS = {
     "stale_window": "ac9fe554729a4fbd9322c3faaadaeebc",  # a touch made before the prompt
     "paired": "7284f71682d54774a563af5e3ca2cee5",  # pairing wrote a key file
 }
-
-
-def write_log(priority: int, line: str) -> None:
-    syslog.openlog(IDENT, syslog.LOG_PID, syslog.LOG_AUTHPRIV)
-    syslog.syslog(priority, line)
 
 
 def clean(value: object) -> str:
@@ -210,16 +185,11 @@ def journal_fields(kind: str, priority: int, text: str, values: dict[str, str]) 
 
 
 def log(kind: str, priority: int, **fields: object) -> None:
-    """One event; a broken journal or logger never changes the result."""
+    """One event; a broken journal never changes the result."""
     values = {key: clean(value) for key, value in fields.items()}
     text = " ".join(f"{key}={value}" for key, value in values.items())
     try:
-        if load_systemd().journal_sendv(journal_fields(kind, priority, text, values)) >= 0:
-            return
-    except Exception:
-        pass
-    try:
-        write_log(priority, text)
+        load_systemd().journal_sendv(journal_fields(kind, priority, text, values))
     except Exception:
         pass
 
@@ -1261,83 +1231,6 @@ def write_atomically(path: Path, data: bytes, mode: int) -> None:
         os.close(directory)
 
 
-def read_regular(path: Path) -> tuple[bytes, int]:
-    """(bytes, permission bits) of a regular file, read without following a symlink (ELOOP)."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError(errno.EINVAL, "not a regular file", str(path))
-        chunks = []
-        while chunk := os.read(fd, 1 << 20):
-            chunks.append(chunk)
-        return b"".join(chunks), stat.S_IMODE(info.st_mode)
-    finally:
-        os.close(fd)
-
-
-def failed(exc: OSError) -> str:
-    return "a symbolic link" if exc.errno == errno.ELOOP else exc.strerror or str(exc)
-
-
-def back_up(files: list[tuple[str, bytes, int]], under: str = "") -> Path:
-    """Copies of `files` (name, bytes, permission bits; read_regular) in a new backup folder
-    BACKUP_ROOT/<UTC timestamp>/ (root 0700), under `under` if given; the folder."""
-    make_dirs(BACKUP_ROOT, 0o700)
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    for suffix in [""] + [f"-{n}" for n in range(1, 100)]:
-        folder = BACKUP_ROOT / (stamp + suffix)
-        try:
-            folder.mkdir(mode=0o700)
-        except FileExistsError:
-            continue
-        os.chmod(folder, 0o700)
-        target = folder / under if under else folder
-        if under:
-            target.mkdir(mode=0o700)
-        for name, data, mode in files:
-            write_atomically(target / name, data, mode & 0o777)
-        return folder
-    raise OSError(errno.EEXIST, "no free backup folder")
-
-
-def back_up_files(names: list[str]) -> int:
-    """--back-up, run only as the installed copy: save the files root is about to replace."""
-    if geteuid() != 0:
-        say(f"error: backups go to {BACKUP_ROOT}; run it as root")
-        return CONFIG
-    if not is_trusted(SELF, 0o755):
-        say("error: backups are made only by an installed, root-owned verifier, never from a "
-            "checkout")
-        return CONFIG
-    present = []
-    for path in map(Path, names):
-        if not path.is_absolute():
-            say(f"error: {path} is not an absolute path")
-            return CONFIG
-        try:
-            data, mode = read_regular(path)
-        except FileNotFoundError:
-            say(f"{path} does not exist; nothing to save")
-            continue
-        except OSError as exc:
-            say(f"error: cannot save {path}: {failed(exc)}")
-            return CONFIG
-        present.append((path, data, mode))
-    if len({path.name for path, _, _ in present}) != len(present):
-        say("error: two files have the same name; back them up separately")
-        return CONFIG
-    if present:
-        try:
-            folder = back_up([(path.name, data, mode) for path, data, mode in present])
-        except OSError as exc:
-            say(f"error: could not write the backup in {BACKUP_ROOT}: {failed(exc)}")
-            return INTERNAL
-        for path, _, _ in present:
-            say(f"Saved {path} as {folder / path.name}")
-    return OK
-
-
 def pair(name: str | None, timeout: float) -> int:
     if geteuid() != 0:
         say(f"error: pairing writes {KEY_DIR}; run it as root")
@@ -1398,14 +1291,15 @@ def pair(name: str | None, timeout: float) -> int:
         try:
             make_dirs(KEY_DIR, 0o755)
             if path.exists():
-                copy = back_up([(path.name, *read_regular(path))], "keys") / "keys" / path.name
-                say(f"Backed up the previous key file to {copy}")
+                old = path.with_name(path.name + ".old")
+                write_atomically(old, path.read_bytes(), 0o644)
+                say(f"Kept the previous key file as {old}")
             write_atomically(path, key.public_bytes(
                 serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo),
                 0o644)
         except OSError as exc:
-            say(f"error: could not write {path}: {failed(exc)}; the previous key file, if any, "
-                "is unchanged")
+            say(f"error: could not write {path}: {exc.strerror or exc}; the previous key file, "
+                "if any, is unchanged")
             return INTERNAL
         try:
             if not load_keys(name):
@@ -1447,16 +1341,13 @@ def timeout_value(text: str) -> float:
 
 
 def parser() -> Parser:
-    top = Parser(prog=IDENT, add_help=False, allow_abbrev=False,  # as listener_argv reads it
-                 description=__doc__.splitlines()[0])
+    top = Parser(prog=IDENT, add_help=False, description=__doc__.splitlines()[0])
     top.add_argument("--timeout", type=timeout_value, default=None,
                      help=f"seconds to wait for a touch (default {DEFAULT_TIMEOUT:g}; "
                           "0: until PAM goes away)")
     top.add_argument("--pair", action="store_true",
                      help="as root: pair the attached tinyTouch with --user")
     top.add_argument("--user", help="the user to pair (with --pair)")
-    top.add_argument("--back-up", nargs="+", metavar="FILE",
-                     help="as root: save copies of FILEs in a new backup folder")
     top.add_argument("--help", action="store_true", help="show this help")
     return top
 
@@ -1471,13 +1362,11 @@ def main(argv: list[str], env: dict, *, guarded: bool = False) -> int:
         except Usage:
             log("result", syslog.LOG_ERR, result=RESULTS[CONFIG], reason="arguments")
             return CONFIG
-        if "PAM_TYPE" in env and (args.help or args.back_up or args.pair):
+        if "PAM_TYPE" in env and (args.help or args.pair):
             return CONFIG  # under PAM, only a touch is ever verified
         if args.help:
             print(parser().format_help(), end="", flush=True)
             return OK
-        if args.back_up:
-            return back_up_files(args.back_up)
         if args.pair:
             timeout = PAIR_TIMEOUT if args.timeout is None else args.timeout
             if guarded:

@@ -41,10 +41,11 @@ With several devices attached, name one before the command:
 a touch on the sensor first. After such a touch the device stays authorized for about two
 minutes, and during that time any program running as you can change it without a touch.
 
-The tool is written for firmware 0.1.34 (`status` shows the device's). To update older firmware:
+The tool is written for firmware 0.1.34 (`status` shows the device's). To update older
+firmware, give the release's version:
 
-    python3 linux/tinytouch.py update 0.1.34 --check   # download, verify, read status; writes nothing
-    python3 linux/tinytouch.py update 0.1.34           # upload, then replug the tinyTouch
+    python3 linux/tinytouch.py update VERSION --check   # download, verify, read status; writes nothing
+    python3 linux/tinytouch.py update VERSION           # upload, then replug the tinyTouch
 
 The release is checked against its manifest and upstream's release key before anything is sent,
 and the update does not touch settings, fingerprints or keys. A release older than the device's
@@ -109,7 +110,8 @@ Pairing records the device's public key as yours in `/etc/tinytouch/keys/USER.pe
 
 Run it as yourself, not as root. It checks the device, then runs the installed verifier through
 `sudo`, which shows the key's SHA-256 fingerprint and asks for one touch. A key already paired
-with another user is refused. After a factory reset, run `piv-create` and pair again.
+with another user is refused, and a key file it replaces is kept beside it as `USER.pem.old`.
+After a factory reset, run `piv-create` and pair again.
 
 To try a touch before changing any PAM file:
 
@@ -122,10 +124,10 @@ It prints its prompt and waits; touch the sensor, and `0` means verified (`$stat
 
 The lines tinyTouch adds to a PAM file are kept in `linux/pam-lines/`, one file per service.
 Before changing `/etc/pam.d/sudo`, open a root shell in another terminal (`sudo -i`) and keep it
-open until `sudo` has been tried in a new terminal. Save the current file; the command prints
-the backup folder, `/var/lib/tinytouch/backup/<UTC time>/`:
+open until `sudo` has been tried in a new terminal. Save the current file (`-n` leaves an earlier
+copy alone):
 
-    sudo /usr/local/lib/tinytouch/tinytouch-verify --back-up /etc/pam.d/sudo
+    sudo cp -an /etc/pam.d/sudo /etc/tinytouch/sudo.pam.orig
 
 Then add the lines of `linux/pam-lines/sudo` after the file's first line. The command stops if
 it is run from another directory and does nothing if the file already runs the verifier; `grep`
@@ -171,8 +173,8 @@ Arch, an upgrade of the `sudo` package that changes this file leaves its version
 
 From the root shell, put the saved file back and check it; `cmp` prints nothing when it is back:
 
-    cp <backup folder>/sudo /etc/pam.d/sudo
-    cmp /etc/pam.d/sudo <backup folder>/sudo
+    cp -a /etc/tinytouch/sudo.pam.orig /etc/pam.d/sudo
+    cmp /etc/pam.d/sudo /etc/tinytouch/sudo.pam.orig
 
 If `sudo` stops working and no root shell is open, `run0` gives one: it goes through polkit's
 PAM file, not sudo's.
@@ -282,16 +284,14 @@ password, log in on a text console (Ctrl-Alt-F3) and run `sudo loginctl unlock-s
 
 ## Updating the verifier
 
-After updating the checkout, save the installed copy and swap the new one in whole:
+After updating the checkout, keep the installed copy as `.old` and swap the new one in whole:
 
     sudo install -m 0755 linux/tinytouch_verify.py /usr/local/lib/tinytouch/tinytouch-verify.new && \
-    sudo /usr/local/lib/tinytouch/tinytouch-verify.new --back-up /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/pam.d/tinytouch-faillock /usr/local/lib/tinytouch/pam.d/other && \
+    sudo cp -a /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/tinytouch-verify.old && \
     sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify && \
     sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
 
-`--back-up` prints the backup folder. To go back, install the saved files from it the same way.
-Backup folders are readable by root only and kept until you delete them; pairing saves a key
-file it replaces in one too.
+To go back, `sudo mv` the `.old` copy over `tinytouch-verify`.
 
 ## Events
 
@@ -339,8 +339,8 @@ challenge, the signature or a key.
 ## Removing everything
 
 Undo each PAM file (sudo, polkit, lock screen), the `pcscd` drop-in and the udev rules as
-described above, then `sudo rm -r /usr/local/lib/tinytouch /etc/tinytouch /var/lib/tinytouch`.
-This also deletes the backups, including the saved `sudo` file.
+described above, then `sudo rm -r /usr/local/lib/tinytouch /etc/tinytouch`. This also deletes
+the saved `sudo` file.
 
 ## Tests
 

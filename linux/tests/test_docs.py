@@ -12,12 +12,14 @@ from pathlib import Path
 TESTS = Path(__file__).resolve().parent
 LINUX = TESTS.parent
 sys.path.insert(0, str(LINUX))
+import fake_pcsc  # noqa: E402
 import tinytouch as tt  # noqa: E402
 import tinytouch_verify as tp  # noqa: E402
 
 README = (LINUX / "README.md").read_text()
 PAM_DIR = LINUX / "pam-lines"  # the lines added to a system PAM service, one file per service
 PAM_RULE = re.compile(r"-?(auth|account|password|session)\s")
+FIRMWARE = LINUX.parent / "firmware" / "tiny_touch_unified" / "main"  # upstream's source
 
 
 def code_lines(text: str) -> list[str]:
@@ -110,6 +112,48 @@ class PathTest(unittest.TestCase):
     def test_cli_pairs_through_the_installed_verifier(self):
         self.assertEqual(tt.VERIFIER, str(tp.INSTALLED))
 
+class CopiesTest(unittest.TestCase):
+    """Values that cannot be imported where they are used, against their one source."""
+
+    def test_copies_match_their_sources(self):
+        def defined(file: str, name: str) -> int:
+            return int(re.search(rf"#define {name} (\w+)", (FIRMWARE / file).read_text())[1], 0)
+
+        piv = (FIRMWARE / "piv.c").read_text()
+        ids = dict(idVendor=tt.VENDOR_ID, idProduct=tt.PRODUCT_ID, manufacturer=tt.NAME,
+                   product=tt.NAME)
+        rules = {rule.name: dict(re.findall(r'ATTRS?\{(\w+)\}=="([^"]+)"', rule.read_text()))
+                 for rule in (LINUX / "udev").glob("*.rules")}
+        conf = (LINUX / "pcsc" / "pcscd-tinytouch.conf").read_text()
+        pairs = {  # what: (the copy, its source)
+            "USB ID": ((int(tt.VENDOR_ID, 16), int(tt.PRODUCT_ID, 16)),
+                       (defined("usb_descriptors.c", "USB_VID"),
+                        defined("usb_descriptors.c", "USB_PID"))),
+            "verifier's USB ID": ((tp.VENDOR, tp.PRODUCT, tp.NAME), tuple(ids.values())[:3]),
+            "udev rules": (rules, dict.fromkeys(rules, ids)),
+            "driver bundle": (f'"0x{tt.VENDOR_ID.upper()}", "0x{tt.PRODUCT_ID}", "{tt.NAME}"'
+                              in (LINUX / "pcsc" / "make-driver-bundle.py").read_text(), True),
+            "driver directory": (set(re.findall(r"/etc/tinytouch/pcsc[\w-]*", README)),
+                                 {re.search(r"PCSCLITE_HP_DROPDIR=(\S+)", conf)[1]}),
+            "finger limits": ((tt.FINGERS, tt.VIEWS, tt.TEMPLATE_LIMIT),
+                              tuple(defined("finger_profiles.h", name) for name in (
+                                  "FINGER_PROFILE_COUNT", "FINGER_PROFILE_VIEWS",
+                                  "FINGER_TEMPLATE_LIMIT"))),
+            "OTA chunk": (tt.CHUNK, defined("firmware_update.h", "FIRMWARE_UPDATE_CHUNK_MAX")),
+            "fake card's touch window": (fake_pcsc.TOUCH_WINDOW, (
+                int(re.search(r"USER_PRESENCE_WINDOW_TICKS = pdMS_TO_TICKS\((\d+)\)", piv)[1])
+                / 1000, int(re.search(r"piv_note_user_presence.*?operations_left = (\d+)", piv,
+                                      re.S)[1]))),
+            "fake card's AUTH window": (fake_pcsc.AUTH_WINDOW, (
+                int(re.search(r"CONFIGURATION_PRESENCE_WINDOW_TICKS = pdMS_TO_TICKS\((\d+)\)",
+                              piv)[1]) / 1000,
+                int(re.search(r"CONFIGURATION_PIV_OPERATION_LIMIT = (\d+)", piv)[1]))),
+        }
+        for what, (copy, source) in pairs.items():
+            with self.subTest(what):
+                self.assertEqual(copy, source)
+
+
 class TextTest(unittest.TestCase):
     def test_readme_quotes_the_code(self):
         prompts = (tp.PROMPT_ENTER.format(label=tp.service_label("sudo")), tp.PROMPT_WAIT,
@@ -117,7 +161,7 @@ class TextTest(unittest.TestCase):
         quotes = [f"`{text}`" for text in prompts] + [
             f"the touch wait is {tp.DEFAULT_TIMEOUT:g} seconds", f"journalctl -t {tp.IDENT}",
             f"`SYSLOG_IDENTIFIER={tp.IDENT}`", str(tp.INSTALLED), f"{tp.KEY_DIR}/",
-            f"`{tp.BACKUP_ROOT}/<UTC time>/`", "linux/pam.d/"]
+            "linux/pam.d/"]
         quotes += [f"linux/pam-lines/{name}" for name in pam_files()]  # each file is applied
         for quote in quotes:
             with self.subTest(quote=quote):

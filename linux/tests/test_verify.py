@@ -98,15 +98,14 @@ class Fixture(unittest.TestCase):
         self.faillock.chmod(0o644)
         self.scard = FakeScard()
         self.card = self.scard.card
-        self.logs = []
         self.alarms = []  # in-process, the watchdog only records: no real alarm in the runner
         self.parent = os.getppid()
         patches = mock.patch.multiple(
             tp, SYS_ROOT=self.sys, KEY_DIR=self.keys, TRUSTED_ROOT=self.root,
-            TRUSTED_UID=os.getuid(), BACKUP_ROOT=self.root / "var" / "lib" / "tinytouch" / "backup",
+            TRUSTED_UID=os.getuid(),
             POLL=0.01, READER_WAIT=0.3, ABSENT_POLL=0.02, BACKOFF=(0.02, 0.16),
             BAD_PAUSE=0.05, scard=self.scard, systemd=self.systemd, pam=self.pam,
-            PAM_CONFDIR=self.confdir, write_log=self.capture_log,
+            PAM_CONFDIR=self.confdir,
             alarm=self.alarms.append, getppid=lambda: self.parent)
         patches.start()
         self.addCleanup(patches.stop)
@@ -118,9 +117,6 @@ class Fixture(unittest.TestCase):
         for field, value in (("idVendor", vendor), ("idProduct", product),
                              ("manufacturer", manufacturer), ("product", title)):
             (device / field).write_text(value + "\n")
-
-    def capture_log(self, priority, line):
-        self.logs.append((priority, line))
 
     def pair_keys(self, *keys, mode=0o644, user=USER):
         path = self.keys / f"{user}.pem"
@@ -149,8 +145,8 @@ class Fixture(unittest.TestCase):
         self.assertEqual(self.scard.contexts, self.scard.released)
 
     def results(self):
-        """The text of every event: journal entries, then any syslog lines."""
-        return [e["MESSAGE"] for e in self.systemd.journal] + [line for _, line in self.logs]
+        """The text of every event sent to the journal."""
+        return [e["MESSAGE"] for e in self.systemd.journal]
 
     def kinds(self):
         names = {value: kind for kind, value in tp.MESSAGE_IDS.items()}
@@ -397,15 +393,12 @@ class VerifyTest(Fixture):
         self.assert_card_left_clean()
 
     def test_log_failure_does_not_change_the_result(self):
-        def broken(priority, line):
-            raise OSError("no syslog")
         for journal in (-111, OSError("no journal")):
             with self.subTest(journal=journal):
                 self.systemd.journal_error = journal
                 self.card.window = None
                 self.card.on_ga = {self.card.ga_count + 2: "touch"}
-                with mock.patch.object(tp, "write_log", broken):
-                    self.assertEqual(self.run_main("--timeout", "5"), 0)
+                self.assertEqual(self.run_main("--timeout", "5"), 0)
 
 EXCLUSIVE = FakeScard.SCARD_SHARE_EXCLUSIVE
 LISTENER_PROMPT = tp.PROMPT_WAIT
@@ -778,8 +771,7 @@ class RequestTest(Fixture):
                     self.assertEqual(self.scard.calls, [])
 
     def test_only_a_local_session_gets_the_touch(self):
-        """sd-login decides, on a fresh fixture each; any error counts as remote. With
-        --timeout 0 a run ends only on 0, 3 or 4."""
+        """sd-login decides, on a fresh fixture each; any error counts as remote."""
         def missing_library():
             raise OSError("libsystemd.so.0: cannot open shared object file")
 
@@ -794,7 +786,7 @@ class RequestTest(Fixture):
             ("remote", ("remote", 1), "5", 1, "remote", looked),
             ("session lookup fails", ("session_error", -errno.ESRCH), "5", 1, "remote_error", None),
             ("remote lookup fails", ("remote", -errno.ENXIO), "5", 1, "remote_error", None),
-            ("no libsystemd", no_library, "5", 1, "remote_error", None),
+            ("no libsystemd", no_library, "5", 1, None, None),  # and so no journal to tell
             ("listener, remote", ("remote", 1), "0", 4, "remote", None),
             ("listener, remote lookup fails", ("remote", -errno.EIO), "0", 4, "remote_error", None),
             ("listener, session lookup fails", ("session_error", -errno.ENOMEM), "0", 4,
@@ -809,7 +801,8 @@ class RequestTest(Fixture):
                 else:
                     setattr(self.systemd, *change)
                 self.assertEqual(self.run_main("--timeout", timeout), code)
-                self.assertIn(f"reason={reason} ", self.results()[-1])
+                if reason:
+                    self.assertIn(f"reason={reason} ", self.results()[-1])
                 if code:
                     self.assertEqual((self.out, self.scard.calls), ("", []))
                     self.assertLess(self.elapsed, 0.05)
@@ -989,14 +982,13 @@ class KeyStoreTest(Fixture):
 class ArgumentsTest(Fixture):
     def test_bad_arguments_are_a_config_error(self):
         for argv in (["--timeout", "-1"], ["--timeout", "abc"], ["--timeout", "nan"],
-                     ["--timeout", "99999"], ["--frobnicate"], ["--timeout"],
-                     ["--time", "0"]):  # no abbreviations: isolate() reads --timeout whole
+                     ["--timeout", "99999"], ["--frobnicate"], ["--timeout"]):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_main(*argv), 4)
                 self.assertEqual(self.out, "")
 
     def test_under_pam_only_a_touch_is_verified(self):
-        for argv in (["--help"], ["--back-up", "/etc/passwd"], ["--pair", "--user", USER]):
+        for argv in (["--help"], ["--pair", "--user", USER]):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_main(*argv), 4)
                 self.assertEqual(self.out, "")
@@ -1071,27 +1063,6 @@ class EventTest(Fixture):
                                             r"mode=timed result=ok reason=verified "
                                             r"key=[0-9a-f]{16} ms=\d+$")
 
-    def test_syslog_gets_the_same_lines_when_the_journal_fails(self):
-        def missing_library():
-            raise OSError("libsystemd.so.0: cannot open shared object file")
-        self.card.on_ga[2] = "touch"
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        sent = [e["MESSAGE"] for e in self.entries()]
-        self.systemd.journal, self.systemd.journal_error = [], -111  # ECONNREFUSED
-        self.card.window = None
-        self.card.on_ga = {self.card.ga_count + 2: "touch"}
-        self.assertEqual(self.run_main("--timeout", "5"), 0)
-        self.assertEqual(self.entries(), [])
-        self.assertEqual([p for p, _ in self.logs], [tp.syslog.LOG_INFO, tp.syslog.LOG_NOTICE])
-        strip_ms = lambda line: re.sub(r" ms=\d+$", "", line)  # noqa: E731
-        self.assertEqual([strip_ms(line) for _, line in self.logs], [strip_ms(m) for m in sent])
-        self.logs.clear()
-        with mock.patch.object(tp, "systemd", None), \
-                mock.patch.object(tp, "Systemd", missing_library):
-            self.assertEqual(self.run_main("--timeout", "5"), 1)  # remote_error, logged
-        self.assertIn("reason=remote_error", self.logs[-1][1])
-
-
 def pam_module(name: str) -> bool:
     return Path("/usr/lib/security", name).exists()
 
@@ -1155,7 +1126,6 @@ for name, value in config.get("set", {}).items():  # HEARTBEAT, WATCHDOG_MARGIN
     setattr(tp, name, value)
 tp.systemd = fake_libs.FakeSystemd()
 tp.pam = fake_libs.FakePam()
-tp.write_log = lambda priority, line: None
 event = config.get("event")
 
 
@@ -1329,22 +1299,6 @@ class ProcessTest(Fixture):
         self.assert_ends_with_its_parent(middle, child)
         self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
 
-    def test_a_listener_is_not_dumpable_from_its_first_statement(self):
-        # isolate() runs before the imports that take most of the start-up (SourceTest).
-        cases = {("--timeout", "0"): True, ("--timeout=0",): True, ("--timeout", "0.0"): True,
-                 ("--timeout", "10"): False, ("--timeout", "0", "--timeout", "10"): False,
-                 (): False, ("--timeout", "abc"): False}
-        for argv, listener in cases.items():
-            with self.subTest(argv=argv):
-                self.assertEqual(tp.listener_argv(list(argv)), listener)
-        script = (f"import sys; sys.path.insert(0, {str(LINUX)!r}); import ctypes; "
-                  "import tinytouch_verify as tp; prctl = ctypes.CDLL(None).prctl; "
-                  "tp.isolate(['--timeout', '10']); print(prctl(3, 0, 0, 0, 0)); "
-                  "tp.isolate(['--timeout', '0']); print(prctl(3, 0, 0, 0, 0))")
-        done = subprocess.run([sys.executable, "-c", script], env=child_env({}),
-                              capture_output=True, text=True, timeout=30)
-        self.assertEqual(done.stdout.split(), ["1", "0"], done.stderr)
-
     def test_installed_program_isolates_itself(self):
         script = LINUX / "tinytouch_verify.py"
         for env, code, shown in (({}, 0, True), ({"PAM_TYPE": "auth"}, 4, False)):
@@ -1356,101 +1310,7 @@ class ProcessTest(Fixture):
             self.assertEqual(done.stderr, b"")
 
 
-class BackUpTest(Fixture):
-    """--back-up: one new backup folder, from the installed copy only."""
-
-    def setUp(self):
-        super().setUp()
-        self.installed = self.root / tp.INSTALLED.relative_to("/")
-        self.installed.parent.mkdir(parents=True, exist_ok=True)
-        for directory in self.installed.relative_to(self.root).parents:
-            (self.root / directory).chmod(0o755)
-        self.installed.write_bytes(b"#!/usr/bin/python3 -I\n# the old verifier\n")
-        self.installed.chmod(0o755)
-        self.pam_file = self.root / "etc" / "pam.d" / "sudo"
-        self.pam_file.parent.mkdir(parents=True)
-        self.pam_file.write_text("#%PAM-1.0\n")
-        self.pam_file.chmod(0o644)
-        self.backups = self.root / "var" / "lib" / "tinytouch" / "backup"
-        for patch in (mock.patch.object(tp, "geteuid", lambda: 0),
-                      mock.patch.object(tp, "SELF", self.installed)):
-            patch.start()
-            self.addCleanup(patch.stop)
-
-    def back_up(self, *paths, env=None):
-        return self.run_main("--back-up", *map(str, paths), env={} if env is None else env)
-
-    def test_saves_each_file_with_its_mode_in_one_new_folder(self):
-        self.assertEqual(self.back_up(self.installed, self.pam_file), 0)
-        folders = list(self.backups.iterdir())
-        self.assertEqual(len(folders), 1)
-        folder = folders[0]
-        self.assertRegex(folder.name, r"^\d{8}T\d{6}Z$")
-        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
-        for original in (self.installed, self.pam_file):
-            copy = folder / original.name
-            self.assertEqual(copy.read_bytes(), original.read_bytes())
-            self.assertEqual(stat.S_IMODE(copy.stat().st_mode),
-                             stat.S_IMODE(original.stat().st_mode))
-            self.assertIn(str(copy), self.out)  # the user is told where the copy went
-
-    def test_a_verifier_larger_than_a_key_file_is_trusted(self):
-        # Its own copy is checked by owner and mode alone: the key files' size limit is not its.
-        self.installed.write_bytes(b"#" * (tp.KEY_FILE_LIMIT + 1))
-        self.assertEqual(self.back_up(self.pam_file), 0)
-
-    def test_a_failed_write_is_told_and_fails(self):
-        def full(path, data, mode):
-            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-        with mock.patch.object(tp, "write_atomically", full):
-            self.assertEqual(self.back_up(self.pam_file), tp.INTERNAL)
-
-    def test_a_symlink_swapped_in_after_a_look_is_refused(self):
-        # The file is opened without following a symlink, and checked through that descriptor,
-        # so a look at the path (here, one that lies) decides nothing.
-        link = self.root / "etc" / "pam.d" / "swapped"
-        link.symlink_to(self.installed)
-        real_lstat = os.lstat
-
-        def lying(path, *args, **kwargs):
-            return real_lstat(self.pam_file) if Path(path) == link else real_lstat(path, *args,
-                                                                                   **kwargs)
-        with mock.patch.object(tp.os, "lstat", lying):
-            self.assertEqual(self.back_up(link), 4)
-        self.assertFalse(self.backups.exists())
-
-    def test_a_second_backup_gets_its_own_folder(self):
-        self.assertEqual(self.back_up(self.pam_file), 0)
-        self.assertEqual(self.back_up(self.pam_file), 0)
-        self.assertEqual(len(list(self.backups.iterdir())), 2)
-
-    def test_missing_files_are_noted_and_skipped(self):
-        missing = self.root / "usr" / "local" / "lib" / "tinytouch" / "pam.d" / "other"
-        self.assertEqual(self.back_up(missing, self.pam_file), 0)
-        self.assertEqual([p.name for p in next(self.backups.iterdir()).iterdir()], ["sudo"])
-        subprocess.run(["rm", "-rf", str(self.backups)])
-        self.assertEqual(self.back_up(missing), 0)
-        self.assertFalse(self.backups.exists())
-
-    def test_refusals_write_nothing(self):
-        link = self.tmp / "link"
-        link.symlink_to(self.pam_file)
-        other = self.tmp / "sudo"
-        other.write_text("x")
-        cases = {"relative": ["etc/pam.d/sudo"], "symlink": [link], "directory": [self.tmp],
-                 "same name twice": [self.pam_file, other]}
-        for name, paths in cases.items():
-            with self.subTest(name):
-                self.assertEqual(self.back_up(*paths), 4)
-        with mock.patch.object(tp, "geteuid", lambda: 1000):
-            self.assertEqual(self.back_up(self.pam_file), 4)
-        with mock.patch.object(tp, "SELF", LINUX / "tinytouch_verify.py"):
-            self.assertEqual(self.back_up(self.pam_file), 4)
-        self.assertEqual(self.back_up(self.pam_file, env=self.env), 4)  # never under PAM
-        self.assertFalse(self.backups.exists())
-
-
-class EnrolTest(Fixture):
+class PairTest(Fixture):
     def setUp(self):
         super().setUp()
         self.installed = self.root / tp.INSTALLED.relative_to("/")
@@ -1486,18 +1346,12 @@ class EnrolTest(Fixture):
         self.card.on_ga[6] = "touch"
         self.assertEqual(self.run_main("--timeout", "5"), 0)
 
-    def test_backs_up_the_previous_file(self):
-        old = self.pair_keys(shared_key(1))
-        before = old.read_bytes()
+    def test_keeps_the_previous_file(self):
+        before = self.pair_keys(shared_key(1)).read_bytes()
         self.card.on_ga[2] = "touch"
         self.assertEqual(self.pair(), 0)
         self.assertEqual(self.path.read_bytes(), spki_pem(self.card.key))
-        backups = list((self.root / "var" / "lib" / "tinytouch" / "backup").glob("*/keys/*"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), before)
-        self.assertRegex(backups[0].parent.parent.name, r"^\d{8}T\d{6}Z$")
-        self.assertEqual(stat.S_IMODE(backups[0].parent.parent.stat().st_mode), 0o700)
-        self.assertIn(str(backups[0]), self.out)
+        self.assertEqual(self.path.with_name(self.path.name + ".old").read_bytes(), before)
 
     def test_failed_write_leaves_the_old_file(self):
         old = self.pair_keys(shared_key(1))
@@ -1507,13 +1361,14 @@ class EnrolTest(Fixture):
 
         def failing(src, dst):
             calls.append(dst)
-            if len(calls) == 2:  # the backup's rename succeeds, the key file's fails
+            if len(calls) == 2:  # the kept copy's rename succeeds, the key file's fails
                 raise OSError("disk full")
             return real(src, dst)
         with mock.patch.object(tp.os, "replace", failing):
             self.assertEqual(self.pair(), 70)
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual(sorted(p.name for p in self.keys.iterdir()), [self.path.name])
+        self.assertEqual(sorted(p.name for p in self.keys.iterdir()),
+                         [self.path.name, self.path.name + ".old"])
 
     def test_already_paired_is_left_alone(self):
         self.pair_keys(self.card.key)

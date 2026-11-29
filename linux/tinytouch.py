@@ -1,31 +1,392 @@
 #!/usr/bin/env python3
-"""Set up and inspect a tinyTouch over its serial console (firmware 0.1.34, protocol 6).
+"""Set up and inspect a tinyTouch over its serial console, and update its firmware.
 
 Ports the parts of upstream's macos/cli.py that a Linux host needs; functions cite their
-upstream counterparts. Each command opens the port, does its work and closes it.
+upstream counterparts. Each command opens the port, does its work and closes it. Standard
+library only, except `update`, which needs python-cryptography.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
+import fcntl
+import hashlib
 import json
 import os
+import re
+import secrets
+import select
+import struct
 import sys
+import termios
 import time
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Callable
 
-import tinytouch_serial as ts
-from tinytouch_serial import (DeviceError, DeviceGone, DeviceRefused, DeviceTimeout, Port,
-                              find_ports)
+# The serial (CDC-ACM) link.
 
-AUTH_TIMEOUT = 20.0  # the firmware waits 7 s for a touch (fingerprint.c FINGER_WAIT_MS)
+VENDOR_ID = "303a"
+PRODUCT_ID = "4001"
+NAME = "tinyTouch"
+PROTOCOL = "6"  # the console protocol this port speaks (STATUS protocol=)
+AUTH_TIMEOUT = 20.0  # seconds for AUTH; the firmware waits 7 s for a touch (FINGER_WAIT_MS)
+# The protocol groups live writes under these verbs (macos/cli.py is_terminal).
+GROUPED = {"SET", "HOST", "FINGER", "RESET", "OTA", "LED"}
+
+
+class DeviceError(Exception):
+    pass
+
+
+class DeviceRefused(DeviceError):
+    """The device answered with an ERR line (the message); the session stays usable."""
+
+
+class DeviceTimeout(DeviceError):
+    pass
+
+
+class DeviceGone(DeviceError):
+    """The serial node hung up or vanished: the device is reconnecting or was unplugged."""
+
+
+GONE = {errno.ENODEV, errno.EIO, errno.ENXIO}
+
+
+def gone(path: str, exc: OSError) -> DeviceError | OSError:
+    return DeviceGone(f"{path} went away ({exc.strerror})") if exc.errno in GONE else exc
+
+
+def find_ports(sys_root: Path = Path("/sys")) -> list[str]:
+    """Serial nodes of attached tinyTouch units. The firmware uses a generic Espressif ID, so
+    the manufacturer and product strings are matched too."""
+    ports = []
+    for tty in sorted((sys_root / "class" / "tty").glob("ttyACM*")):
+        usb_device = (tty / "device").resolve().parent
+        try:
+            ids = [(usb_device / name).read_text().strip()
+                   for name in ("idVendor", "idProduct", "manufacturer", "product")]
+        except OSError:
+            continue
+        if ids == [VENDOR_ID, PRODUCT_ID, NAME, NAME]:
+            ports.append(f"/dev/{tty.name}")
+    return ports
+
+
+def pick_port(path: str | None, nodes: list[str]) -> str:
+    """The one attached tinyTouch among `nodes`, or `path` if it is one of them: commands
+    written to some other serial device could do anything to it."""
+    if path:
+        if os.path.realpath(path) not in nodes:
+            raise DeviceError(f"{path} is not an attached tinyTouch")
+        return os.path.realpath(path)
+    if not nodes:
+        raise DeviceError("no tinyTouch found (plugged in, udev rule installed?)")
+    if len(nodes) > 1:
+        raise DeviceError(f"found {len(nodes)} tinyTouch units; choose one with --port")
+    return nodes[0]
+
+
+def is_terminal(command: str, line: str) -> bool:
+    """Whether `line` ends the device's reply to `command` (as upstream macos/cli.py)."""
+    words = command.split()
+    verb = words[0]
+    if line in ("ERR COMMAND", "ERR LINE") or line.startswith("ERR LOCKED"):
+        return True
+    if verb == "PING":
+        return line.startswith("PONG") or line.startswith("ERR PING")
+    fields = line.split()
+    if len(fields) < 2 or fields[0] not in {"OK", "ERR"}:
+        return False
+    if fields[1] == verb:
+        return True
+    return len(words) > 1 and verb in GROUPED and fields[1] == words[1]
+
+
+def fields(line: str) -> dict[str, str]:
+    return dict(re.findall(r"([A-Za-z_]+)=([^ ]+)", line))
+
+
+class Port:
+    """One exclusive session on the device's serial port; the firmware serves one client."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.broken = False
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as exc:
+            raise gone(path, exc) from None
+        try:
+            fcntl.ioctl(self.fd, termios.TIOCEXCL)
+            attrs = termios.tcgetattr(self.fd)
+            attrs[0] = attrs[1] = attrs[3] = 0
+            # HUPCL: if this process dies, the kernel's last close still drops DTR, which tells
+            # the firmware the host left (an enrollment then rolls back).
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL | termios.HUPCL
+            attrs[4] = attrs[5] = termios.B115200
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            # The firmware writes only while the host holds the port open (DTR); upstream
+            # also drops RTS.
+            for request, line in ((termios.TIOCMBIS, termios.TIOCM_DTR),
+                                  (termios.TIOCMBIC, termios.TIOCM_RTS)):
+                try:
+                    fcntl.ioctl(self.fd, request, struct.pack("I", line))
+                except OSError:
+                    pass  # a pseudo-terminal (tests) has no modem lines
+            termios.tcflush(self.fd, termios.TCIOFLUSH)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        self.buffer = b""
+
+    def __enter__(self) -> Port:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            try:
+                fcntl.ioctl(self.fd, termios.TIOCMBIC, struct.pack("I", termios.TIOCM_DTR))
+            except OSError:
+                pass  # gone already, or a pseudo-terminal
+            os.close(self.fd)
+            self.fd = -1
+
+    def write_line(self, text: str) -> None:
+        data = (text + "\n").encode("ascii")
+        deadline = time.monotonic() + 5
+        while data:
+            if time.monotonic() > deadline:
+                raise DeviceError(f"write to {self.path} timed out")
+            select.select([], [self.fd], [], 0.2)
+            try:
+                data = data[os.write(self.fd, data):]
+            except BlockingIOError:
+                pass
+            except OSError as exc:
+                raise gone(self.path, exc) from None
+
+    def read_line(self, deadline: float) -> str | None:
+        while b"\n" not in self.buffer:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            if select.select([self.fd], [], [], min(left, 0.2))[0]:
+                try:
+                    chunk = os.read(self.fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    raise gone(self.path, exc) from None
+                if not chunk:  # hang-up: the USB device detached
+                    raise DeviceGone(f"{self.path} went away")
+                self.buffer += chunk
+        raw, self.buffer = self.buffer.split(b"\n", 1)
+        return raw.decode("utf-8", "replace").strip()
+
+    def command(self, command: str, timeout: float = 8.0, *, check: bool = True,
+                on_line: Callable[[str], None] | None = None) -> list[str]:
+        """Send one command and return its reply lines, the terminal one last. Earlier lines
+        (EVENT prompts, LOG lines) also go to `on_line` as they arrive."""
+        if self.broken:
+            raise DeviceError("the session is out of sync after an unfinished command; reopen it")
+        lines: list[str] = []
+        try:
+            self.write_line(command)
+            deadline = time.monotonic() + timeout
+            while True:
+                line = self.read_line(deadline)
+                if line is None:
+                    raise DeviceTimeout(f"no reply to {command.split()[0]} within {timeout:g} s")
+                if not line:
+                    continue
+                lines.append(line)
+                if is_terminal(command, line):
+                    break
+                if on_line:
+                    on_line(line)
+        except BaseException:
+            # The device may still answer; that late reply would be read as the next one's.
+            self.broken = True
+            raise
+        if check and lines[-1].startswith("ERR"):
+            raise DeviceRefused(lines[-1])
+        return lines
+
+    # STATUS counts the templates (fingerprint.c fingerprint_count), which with a failing sensor
+    # retries with recovery for ~14 s; waiting longer lets it report sensor=offline, not time out.
+    def status(self, timeout: float = 20.0) -> dict[str, str]:
+        line = self.command("STATUS", timeout)[-1]
+        if not line.startswith("OK STATUS "):
+            raise DeviceError(f"unexpected STATUS reply: {line}")
+        return fields(line)
+
+
+def wait_for_return(port: Port, timeout: float = 60.0, find: Callable[[], list[str]] | None = None,
+                    gone_within: float = 10.0) -> Port:
+    """Close `port` once its device has left the bus (or `gone_within` passed), then wait for one
+    tinyTouch to come back and return a new session on it (macos/cli.py wait_for_reconnect)."""
+    find = find or find_ports
+    deadline = time.monotonic() + timeout
+    gone_by = min(deadline, time.monotonic() + gone_within)
+    try:
+        while port.fd >= 0 and time.monotonic() < gone_by and port.path in find():
+            port.read_line(min(gone_by, time.monotonic() + 0.2))  # a late line is moot now
+    except DeviceGone:
+        pass
+    port.close()
+    while True:
+        nodes = find()
+        if len(nodes) == 1:
+            try:
+                return Port(nodes[0])
+            except (OSError, DeviceError):
+                pass  # udev may not have applied its permissions yet
+        if time.monotonic() >= deadline:
+            raise DeviceGone(f"the tinyTouch did not come back within {timeout:g} s")
+        time.sleep(0.2)
+
+
+# Firmware updates, through the device's own serial OTA. The device writes the image to its spare
+# app slot, checks the SHA-256 and upstream's RSA signature at commit, and boots the new image on
+# the next power cycle, falling back only if it fails before finishing startup. Before anything
+# reaches the device, the image is checked against the release manifest and its signature block
+# against upstream's pinned release key.
+
+RELEASES = "https://github.com/ZimengXiong/tinyTouch/releases/download"
+# SHA-256 of the SubjectPublicKeyInfo of upstream's app-signing key (RSA-3072), read from the
+# signature blocks of the v0.1.28 and v0.1.34 release images.
+UPSTREAM_KEY_SHA256 = "94d87aaf1562bf2a9ea71fa62497e47581d0e5bfbba8df5917f9d3eeefbbc99f"
+CHUNK = 3072  # FIRMWARE_UPDATE_CHUNK_MAX in firmware_update.h
+SECTOR = 4096
+SIG_MAGIC, SIG_VERSION, SIG_BLOCK_LEN = 0xE7, 0x02, 1216
+
+
+def download(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=30) as response:
+        return response.read()
+
+
+def fetch_release(version: str, get=download) -> bytes:
+    """The release's OTA image, checked against its manifest."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise CliError(f"not a stable release version: {version}")
+    root = f"{RELEASES}/v{version}"
+    manifest = json.loads(get(f"{root}/release-manifest.json"))
+    ota = manifest.get("ota") if isinstance(manifest, dict) else None
+    if not isinstance(ota, dict) or manifest.get("version") != version:
+        raise CliError("the release manifest does not describe this version's OTA image")
+    name, size, digest = ota.get("file"), ota.get("size"), ota.get("sha256")
+    if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+\.bin", name)
+            or type(size) is not int or size <= 0
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise CliError("the release manifest's OTA entry is malformed")
+    image = get(f"{root}/{name}")
+    if len(image) != size or hashlib.sha256(image).hexdigest() != digest:
+        raise CliError("the downloaded image does not match the release manifest")
+    return image
+
+
+def signing_key_sha256(image: bytes) -> str:
+    """Verify the image's ESP-IDF v2 signature block; return its key's SubjectPublicKeyInfo hash.
+
+    The block sits in the image's last 4 KiB sector: magic, version, 2 reserved, SHA-256 of
+    everything before the sector, modulus (384 LE), exponent (4 LE), R^-1 (384), M' (4),
+    RSA-PSS signature (384 LE), CRC-32 of the preceding 1196 bytes, 16 bytes padding.
+    """
+    from cryptography.exceptions import InvalidSignature  # only `update` needs the package
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
+
+    if len(image) < 2 * SECTOR or len(image) % SECTOR:
+        raise CliError("the image is not sector-aligned with a signature sector")
+    body, block = image[:-SECTOR], image[-SECTOR:][:SIG_BLOCK_LEN]
+    if block[0] != SIG_MAGIC or block[1] != SIG_VERSION:
+        raise CliError("the image has no signature block")
+    if zlib.crc32(block[:1196]) != struct.unpack("<I", block[1196:1200])[0]:
+        raise CliError("the signature block is corrupt")
+    digest = hashlib.sha256(body).digest()
+    if block[4:36] != digest:
+        raise CliError("the image does not match its signature block's digest")
+    modulus = int.from_bytes(block[36:420], "little")
+    exponent = int.from_bytes(block[420:424], "little")
+    signature = int.from_bytes(block[812:1196], "little").to_bytes(384, "big")
+    key = rsa.RSAPublicNumbers(exponent, modulus).public_key()
+    try:
+        key.verify(signature, digest, padding.PSS(padding.MGF1(hashes.SHA256()), 32),
+                   utils.Prehashed(hashes.SHA256()))
+    except InvalidSignature:
+        raise CliError("the image's signature does not verify") from None
+    spki = key.public_bytes(serialization.Encoding.DER,
+                            serialization.PublicFormat.SubjectPublicKeyInfo)
+    return hashlib.sha256(spki).hexdigest()
+
+
+def check_image(image: bytes, pinned: str = UPSTREAM_KEY_SHA256) -> None:
+    if signing_key_sha256(image) != pinned:
+        raise CliError("the image is signed, but not with upstream's release key")
+
+
+def stage(port: Port, image: bytes) -> None:
+    """Upload and commit the image; the device boots it after the next power cycle."""
+    # An interrupted earlier upload may still hold the OTA session; aborting it is safe because
+    # the running firmware lives in the other slot.
+    port.command("OTA ABORT", 4, check=False)
+    authorize(port, "update the firmware")
+    token = secrets.token_hex(16)
+    digest = hashlib.sha256(image).hexdigest()
+    # BEGIN erases the spare slot, which takes a few seconds.
+    if port.command(f"OTA BEGIN {token} {len(image)} {digest}", 30)[-1] != "OK OTA BEGIN next=0":
+        raise CliError("the device did not start the upload at offset 0")
+    try:
+        shown = -1
+        for offset in range(0, len(image), CHUNK):
+            chunk = image[offset:offset + CHUNK]
+            line = port.command(
+                f"OTA WRITE {token} {offset} {base64.b64encode(chunk).decode()}", 10)[-1]
+            if fields(line).get("next") != str(offset + len(chunk)):
+                raise CliError(f"unexpected reply at offset {offset}: {line}")
+            percent = (offset + len(chunk)) * 100 // len(image)
+            if percent // 10 != shown:
+                shown = percent // 10
+                say(f"Uploaded {percent}%")
+        say("Verifying on the device...")
+        line = port.command(f"OTA COMMIT {token}", 30)[-1]
+    except BaseException:
+        try:
+            port.command(f"OTA ABORT {token}", 4, check=False)
+        except DeviceError:
+            pass
+        raise
+    if line != "OK OTA STAGED power_cycle=required":
+        raise CliError(f"the device did not confirm the staged image: {line}")
+
+
+def is_downgrade(device: str | None, version: str) -> bool:
+    """Whether `version` is older than the device's firmware. A device version that is not
+    X.Y.Z (a development build) counts as newer, so replacing it needs the user's say-so."""
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", device or "")
+    if not match:
+        return True
+    return tuple(map(int, match.groups())) > tuple(map(int, version.split(".")))
+
+
+# The commands.
+
 ENROLL_TIMEOUT = 300.0  # as upstream enroll_finger; four views take the firmware up to ~200 s
 CREATE_TIMEOUT = 90.0  # two RSA-2048 keys; upstream allows 45 s
 RETURN_TIMEOUT = 60.0
 FINGERS, VIEWS, TEMPLATE_LIMIT = 10, 4, 40  # finger_profiles.h
 VIEW_NAMES = ("left edge", "right edge", "top", "center")  # upstream ENROLLMENT_VIEWS
 # piv_touch is the saved setting; piv_touch_active is the mode the firmware read at boot.
-CHECKS = (("protocol", "6"), ("mode", "piv"), ("piv_auto_type", "0"), ("piv_touch", "off"),
+CHECKS = (("protocol", PROTOCOL), ("mode", "piv"), ("piv_auto_type", "0"), ("piv_touch", "off"),
           ("piv_touch_active", "off"), ("ota", "idle"), ("sensor", "ready"))
 PAIR_CHECKS = CHECKS + (("piv", "ready"),)
 SUMMARY = ("firmware", "build", "protocol", "mode", "piv", "sensor", "fingerprints", "ota",
@@ -79,7 +440,8 @@ def human_error(exc: Exception) -> str:
         "ERR AUTH sensor=offline": "The fingerprint sensor is unavailable. Replug the tinyTouch.",
         "ERR FINGER inventory_unavailable":
             "Could not read the fingerprint inventory; nothing was changed.",
-        "ERR COMMAND": "The firmware does not know this command; this tool needs 0.1.34.",
+        "ERR COMMAND": "The firmware does not know this command; it may be older than this "
+                       "tool was written for (linux/README.md).",
         "ERR PIV BUSY": "The device is already creating keys.",
         "ERR PIV CREATE": "The device did not create the keys (ERR PIV CREATE).",
     }
@@ -100,7 +462,7 @@ def confirm(word: str) -> None:
 
 
 def open_port(args: argparse.Namespace) -> Port:
-    node = ts.pick_port(args.port, find_ports())
+    node = pick_port(args.port, find_ports())
     try:
         return Port(node)
     except OSError as exc:
@@ -112,8 +474,9 @@ def open_port(args: argparse.Namespace) -> Port:
 def device_status(port: Port, *, sensor: bool = False) -> dict[str, str]:
     """STATUS, refusing other protocols (upstream protocol6, sensor_ready)."""
     status = port.status()
-    if status.get("protocol") != "6":
-        raise CliError(f"this tool speaks protocol 6; the device reports {status.get('protocol')}")
+    if status.get("protocol") != PROTOCOL:
+        raise CliError(f"this tool speaks protocol {PROTOCOL}; the device reports "
+                       f"{status.get('protocol')}")
     if sensor and status.get("sensor") != "ready":
         raise CliError("the fingerprint sensor is unavailable; replug the tinyTouch")
     return status
@@ -122,7 +485,7 @@ def device_status(port: Port, *, sensor: bool = False) -> dict[str, str]:
 def finger_inventory(port: Port) -> tuple[dict[int, int], int, int]:
     """Views per enrolled finger, capacity in templates, and the finger with a pending
     journal (upstream finger_inventory; config_console.c fingerprint_list)."""
-    data = ts.fields(port.command("FINGER LIST", 6)[-1])
+    data = fields(port.command("FINGER LIST", 6)[-1])
     try:
         groups = {} if data["groups"] == "none" else {
             int(n): int(v) for n, v in (item.split(":") for item in data["groups"].split(","))}
@@ -347,7 +710,7 @@ def status_after_return(port: Port) -> dict[str, str]:
     so STATUS waits for it to finish."""
     deadline = time.monotonic() + RETURN_TIMEOUT + CREATE_TIMEOUT
     while True:
-        port = ts.wait_for_return(port, RETURN_TIMEOUT, find=find_ports)
+        port = wait_for_return(port, RETURN_TIMEOUT, find=find_ports)
         try:
             with port:
                 return port.status(CREATE_TIMEOUT)
@@ -414,8 +777,32 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_update(args: argparse.Namespace) -> int:
-    import tinytouch_update  # needs python-cryptography, which no other command does
-    return tinytouch_update.run(args)
+    """Download and verify a release, then stage it on the device (needs python-cryptography)."""
+    try:
+        image = fetch_release(args.version)
+    except (OSError, ValueError) as exc:  # no network, or a manifest that is not JSON
+        raise CliError(f"could not fetch the release: {exc}") from None
+    check_image(image)
+    say(f"Image v{args.version}: {len(image)} bytes, sha256 {hashlib.sha256(image).hexdigest()}, "
+        "signed with upstream's release key.")
+    with open_port(args) as port:
+        status = device_status(port)
+        say("Device: " + " ".join(f"{key}={status.get(key)}" for key in
+                                  ("protocol", "firmware", "mode", "fingerprints", "ota")))
+        if status.get("ota") != "idle":
+            raise CliError("the device needs ota=idle")
+        if status.get("firmware") == args.version:
+            say("Already on this version.")
+            return 0
+        if is_downgrade(status.get("firmware"), args.version) and not args.allow_downgrade:
+            raise CliError(f"v{args.version} is older than the device's firmware "
+                           f"{status.get('firmware')}; use --allow-downgrade to install it")
+        if args.check:
+            say("Check passed; nothing written.")
+            return 0
+        stage(port, image)
+    say("Staged. Unplug the tinyTouch and plug it back in to boot the new firmware.")
+    return 0
 
 
 def cmd_pair(args: argparse.Namespace) -> int:
@@ -479,7 +866,7 @@ def parser() -> argparse.ArgumentParser:
     sub.add_argument("name", nargs="?", help=", ".join(SETTINGS))
     sub.add_argument("value", nargs="?", help="new value (asks for a touch)")
     sub = add("update", cmd_update, "update the firmware to a stock upstream release")
-    sub.add_argument("version", help="release, e.g. 0.1.34")
+    sub.add_argument("version", help="release version, as X.Y.Z")
     sub.add_argument("--check", action="store_true", help="verify only; write nothing")
     sub.add_argument("--allow-downgrade", action="store_true",
                      help="install a release older than the device's firmware")

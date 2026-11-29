@@ -1,4 +1,4 @@
-"""The tinytouch command line against a fake firmware 0.1.34 console on a pseudo-terminal."""
+"""The tinytouch command line against a fake firmware console on a pseudo-terminal."""
 
 import importlib
 import io
@@ -13,7 +13,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tinytouch as tt  # noqa: E402
-import tinytouch_serial as ts  # noqa: E402
 from fake_device import FakeDevice, ModemLines, new_state  # noqa: E402
 
 ONE = {1: 4}
@@ -38,7 +37,7 @@ class CliTest(unittest.TestCase):
         self.modem = ModemLines()
         with mock.patch.object(tt, "ask", ask), \
                 mock.patch.object(tt, "find_ports", lambda: list(state.paths)), \
-                mock.patch.object(ts.fcntl, "ioctl", self.modem), \
+                mock.patch.object(tt.fcntl, "ioctl", self.modem), \
                 redirect_stdout(out), redirect_stderr(err):
             code = tt.main(list(argv))
         self.state, self.out, self.err = state, out.getvalue(), err.getvalue()
@@ -72,19 +71,18 @@ class ParserTest(CliTest):
         state = new_state()
         hidden = {name: None for name in sys.modules if name.split(".")[0] == "cryptography"}
         with mock.patch.dict(sys.modules, {**hidden, "cryptography": None}):
-            for name in ("tinytouch", "tinytouch_update"):
-                sys.modules.pop(name, None)
+            sys.modules.pop("tinytouch", None)
             fresh = importlib.import_module("tinytouch")
             with mock.patch.object(tt, "main", fresh.main), \
                     mock.patch.object(fresh, "find_ports", lambda: list(state.paths)):
                 self.assertEqual(self.run_cli("status", state=state), 0)
-        self.assertIn("0.1.34", self.out)
+        self.assertIn(self.state.firmware, self.out)
 
 
 class StatusTest(CliTest):
     def test_human(self):
         self.assertEqual(self.run_cli("status"), 0)
-        self.assertIn("0.1.34", self.out)
+        self.assertIn(self.state.firmware, self.out)
         self.assertIn("unconfigured", self.out)
 
     def test_json(self):
@@ -295,17 +293,6 @@ class ConfigTest(CliTest):
         self.assertEqual(self.sent("SET"), [])
 
 
-class UpdateTest(CliTest):
-    def test_delegates(self):
-        import tinytouch_update
-        with mock.patch.object(tinytouch_update, "run", return_value=0) as update:
-            self.assertEqual(tt.main(["--port", "/dev/null", "update", "0.1.34", "--check"]), 0)
-            self.assertEqual(tt.main(["update", "0.1.33", "--allow-downgrade"]), 0)
-        self.assertEqual([(a.version, a.port, a.check, a.allow_downgrade)
-                          for (a,), _ in update.call_args_list],
-                         [("0.1.34", "/dev/null", True, False), ("0.1.33", None, False, True)])
-
-
 class PairTest(CliTest):
     def pair(self, state=None, device=True, uid=1000, verifier=True):
         with tempfile.TemporaryDirectory() as tmp:
@@ -329,7 +316,7 @@ class PairTest(CliTest):
     def test_refusals_never_call_sudo(self):
         busy = new_state(piv="ready", fingers=dict(ONE))
         FakeDevice(busy)
-        self.addCleanup(ts.Port(busy.paths[0]).close)  # another program holds the port
+        self.addCleanup(tt.Port(busy.paths[0]).close)  # another program holds the port
         auto_type = new_state(piv="ready", fingers=dict(ONE))
         auto_type.values["piv_auto_type"] = 1
         cases = {

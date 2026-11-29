@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Make a pcscd driver directory whose CCID driver knows the tinyTouch.
 
-The stock ccid driver matches readers by USB ID and does not list 303a:4001, so pcscd ignores
-the tinyTouch. Both pcscd and libccid read drivers from $PCSCLITE_HP_DROPDIR instead of
+The stock ccid driver matches readers by USB ID and does not list the tinyTouch's, so pcscd
+ignores the tinyTouch. Both pcscd and libccid read drivers from $PCSCLITE_HP_DROPDIR instead of
 /usr/lib/pcsc/drivers when it is set, so this writes a copy of the ccid bundle there with the
 tinyTouch added, and links the driver binary rather than copying it. Re-run after a ccid upgrade.
 """
@@ -54,7 +54,7 @@ def make_bundle(target: Path, system: Path = SYSTEM_BUNDLE) -> Path:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("target", type=Path,
-                        help="driver directory to write, e.g. /etc/tinytouch/pcsc-drivers")
+                        help="driver directory to write (the one pcscd-tinytouch.conf names)")
     args = parser.parse_args(argv)
     # pcscd runs as its own user; sudo keeps the caller's umask, which may be 077.
     os.umask(0o022)
