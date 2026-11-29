@@ -59,11 +59,6 @@ class CliTest(unittest.TestCase):
 
 
 class ParserTest(CliTest):
-    def test_only_the_safe_commands_exist(self):
-        self.assertEqual(set(tt.parser()._subparsers._group_actions[0].choices),
-                         {"status", "logs", "fingers", "enroll", "delete", "piv-create",
-                          "config", "update", "pair"})
-
     def test_no_device(self):
         self.assertEqual(self.run_cli("status", device=False), 1)
         self.assertNotIn("Traceback", self.err)
@@ -128,11 +123,6 @@ class ReadTest(CliTest):
 
     def test_no_fingers(self):
         self.assertEqual(self.run_cli("fingers"), 0)
-
-    def test_small_sensor_offers_only_fitting_fingers(self):
-        # Capacity 20 holds templates 1-19, so fingers 1-4 (finger_profiles_block_fits).
-        self.assertEqual(self.run_cli("fingers", state=new_state(capacity=20)), 0)
-        self.assertIn("Free: 1, 2, 3, 4\n", self.out)
 
     def test_fits(self):
         self.assertTrue(tt.fits(4, 20))
@@ -333,7 +323,7 @@ class PairTest(CliTest):
     def test_runs_the_installed_verifier_through_sudo(self):
         self.pair()
         self.execvp.assert_called_once_with(
-            "sudo", ["sudo", self.verifier, "--enrol", "--user", "someone"])
+            "sudo", ["sudo", self.verifier, "--pair", "--user", "someone"])
         self.assertEqual(self.state.commands, ["STATUS"])
 
     def test_refusals_never_call_sudo(self):

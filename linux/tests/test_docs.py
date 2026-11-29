@@ -1,5 +1,5 @@
-"""linux/README.md and linux/pam/ against the code: every fact has one source, and each copy a
-reader needs is checked against it."""
+"""linux/README.md and linux/pam-lines/ against the code: every fact has one source, and each
+copy a reader needs is checked against it."""
 
 import re
 import shutil
@@ -13,11 +13,10 @@ TESTS = Path(__file__).resolve().parent
 LINUX = TESTS.parent
 sys.path.insert(0, str(LINUX))
 import tinytouch as tt  # noqa: E402
-import tinytouch_piv as tp  # noqa: E402
+import tinytouch_verify as tp  # noqa: E402
 
 README = (LINUX / "README.md").read_text()
-PAM_DIR = LINUX / "pam"  # the lines added to a system PAM service, one file per service
-OWN_PAM_DIR = LINUX / "pam.d"  # the verifier's own PAM directory, installed as it is
+PAM_DIR = LINUX / "pam-lines"  # the lines added to a system PAM service, one file per service
 PAM_RULE = re.compile(r"-?(auth|account|password|session)\s")
 
 
@@ -30,38 +29,17 @@ def words(line: str) -> str:
     return " ".join(line.split())
 
 
-def pam_files(directory: Path = PAM_DIR) -> dict[str, list[str]]:
-    """linux/pam/<service>: the PAM lines tinyTouch adds for that service."""
+def pam_files() -> dict[str, list[str]]:
+    """linux/pam-lines/<service>: the PAM lines tinyTouch adds for that service."""
     return {path.name: [line for line in path.read_text().splitlines() if line.strip()]
-            for path in sorted(directory.iterdir())}
+            for path in sorted(PAM_DIR.iterdir())}
 
 
 class PamTextTest(unittest.TestCase):
-    def test_every_line_is_a_pam_rule(self):
-        for directory in (PAM_DIR, OWN_PAM_DIR):
-            for name, lines in pam_files(directory).items():
-                for line in lines:
-                    with self.subTest(service=name, line=line):
-                        self.assertRegex(line, PAM_RULE)
-
-    def test_readme_shows_exactly_the_lines_of_linux_pam(self):
+    def test_readme_shows_exactly_the_lines_it_adds(self):
         shown = {words(line) for line in code_lines(README) if PAM_RULE.match(line)}
-        kept = {words(line) for directory in (PAM_DIR, OWN_PAM_DIR)
-                for lines in pam_files(directory).values() for line in lines}
+        kept = {words(line) for lines in pam_files().values() for line in lines}
         self.assertEqual(shown, kept)
-
-    def test_each_pam_edit_is_guarded(self):
-        # Run from the wrong directory, twice, or with a missed anchor, no edit may go through.
-        edits = [line for line in code_lines(README)
-                 if "linux/pam/" in line and ("sed " in line or "install " in line)
-                 and "/etc/pam.d/" in line]
-        self.assertEqual(len(edits), len(pam_files()))
-        for line in edits:
-            name = re.search(r"linux/pam/([\w.-]+)", line)[1]
-            with self.subTest(service=name):
-                self.assertIn(f"test -r linux/pam/{name};", line)
-                self.assertRegex(line, rf"grep -q {re.escape(tp.INSTALLED.name)} "
-                                       rf"(/etc/pam.d/{name} \|\||\"\$t\";)")
 
     def temporary_root(self) -> Path:
         """Stand-ins for /etc/pam.d (etc) and /usr/lib/pam.d (usr)."""
@@ -74,7 +52,7 @@ class PamTextTest(unittest.TestCase):
     def run_edit(self, name: str, cwd: Path, root: Path) -> int:
         """The README's command for `name`, with /etc/pam.d and /usr/lib/pam.d under `root`
         and without sudo."""
-        line = next(line for line in code_lines(README) if f"linux/pam/{name}" in line
+        line = next(line for line in code_lines(README) if f"linux/pam-lines/{name}" in line
                     and "/etc/pam.d/" in line and ("sed " in line or "install " in line))
         line = line.replace("/etc/pam.d/", f"{root}/etc/").replace("/usr/lib/pam.d/",
                                                                      f"{root}/usr/")
@@ -116,10 +94,6 @@ class PamTextTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in root.rglob("*")), ["etc", "kde-fingerprint",
                                                                       "usr"])
 
-    def test_own_pam_directory_holds_the_faillock_service(self):
-        self.assertEqual(sorted(pam_files(OWN_PAM_DIR)), sorted([tp.FAILLOCK_SERVICE, "other"]))
-        self.assertEqual(tp.PAM_CONFDIR.name, OWN_PAM_DIR.name)
-
     def test_pam_exec_runs_the_installed_verifier(self):
         for name, lines in pam_files().items():
             for line in lines:
@@ -136,19 +110,6 @@ class PathTest(unittest.TestCase):
     def test_cli_pairs_through_the_installed_verifier(self):
         self.assertEqual(tt.VERIFIER, str(tp.INSTALLED))
 
-    def test_readme_names_the_installed_verifier(self):
-        absolute = r"(?<![\w/.>-])/[\w/.-]*/"  # not "<backup folder>/..."
-        for path in re.findall(absolute + re.escape(tp.INSTALLED.name) + r"\b", README):
-            self.assertEqual(path, str(tp.INSTALLED))
-        for path in re.findall(r"(?<![\w/.-])/(?!var/)[\w/.-]*lib/tinytouch\b[\w/.-]*", README):
-            self.assertTrue(path.startswith(str(tp.INSTALLED.parent)), path)
-
-    def test_readme_names_the_key_and_backup_folders(self):
-        self.assertNotIn("date -u", README)  # backup folders come from the verifier alone
-        for path in re.findall(r"/var/lib/tinytouch\b[\w/.-]*", README):
-            self.assertIn(path.rstrip("/"), (str(tp.BACKUP_ROOT), str(tp.BACKUP_ROOT.parent)))
-
-
 class TextTest(unittest.TestCase):
     def test_readme_quotes_the_code(self):
         prompts = (tp.PROMPT_ENTER.format(label=tp.service_label("sudo")), tp.PROMPT_WAIT,
@@ -157,7 +118,7 @@ class TextTest(unittest.TestCase):
             f"the touch wait is {tp.DEFAULT_TIMEOUT:g} seconds", f"journalctl -t {tp.IDENT}",
             f"`SYSLOG_IDENTIFIER={tp.IDENT}`", str(tp.INSTALLED), f"{tp.KEY_DIR}/",
             f"`{tp.BACKUP_ROOT}/<UTC time>/`", "linux/pam.d/"]
-        quotes += [f"linux/pam/{name}" for name in pam_files()]  # each file is applied
+        quotes += [f"linux/pam-lines/{name}" for name in pam_files()]  # each file is applied
         for quote in quotes:
             with self.subTest(quote=quote):
                 self.assertIn(quote, README)

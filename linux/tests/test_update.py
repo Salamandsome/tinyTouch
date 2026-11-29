@@ -86,13 +86,15 @@ class ReleaseTest(unittest.TestCase):
     def test_fetch_checks_the_manifest(self):
         image = b"\x01" * 5000
         get = lambda files: lambda url: files[url.rsplit("/", 1)[1]]  # noqa: E731
-        self.assertEqual(tu.fetch_release("0.1.34", get(release("0.1.34", image)))[0], image)
+        self.assertEqual(tu.fetch_release("0.1.34", get(release("0.1.34", image))), image)
         for name, version, ota, error in (
                 ("hash mismatch", "0.1.34", {"sha256": "0" * 64}, "does not match"),
                 ("path in file name", "0.1.34", {"file": "../x.bin"}, "malformed"),
                 ("other version in manifest", "0.1.33", {}, "does not describe")):
             with self.subTest(name), self.assertRaisesRegex(tu.UpdateError, error):
                 tu.fetch_release(version, get(release("0.1.34", image, **ota)))
+        with self.assertRaises(tu.UpdateError):  # a manifest that is not an object
+            tu.fetch_release("0.1.34", lambda url: b"[]")
 
 
 class StageTest(unittest.TestCase):
@@ -152,7 +154,9 @@ class MainTest(unittest.TestCase):
                 ("newer as a number", ("0.1.10", "--check"), dict(firmware="0.1.9"), 0,
                  "nothing written"),
                 ("development build", ("0.1.35", "--check"), dict(firmware="development"), 1,
-                 "--allow-downgrade")):
+                 "--allow-downgrade"),
+                ("a release's development build", ("0.1.35", "--check"),
+                 dict(firmware="0.1.35-dev"), 1, "--allow-downgrade")):
             with self.subTest(name):
                 self.assertEqual(self.run_main(*argv, state=new_state(**device)), code)
                 self.assertIn(text, self.err if code else self.out)

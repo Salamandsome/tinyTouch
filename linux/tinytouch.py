@@ -31,7 +31,7 @@ PAIR_CHECKS = CHECKS + (("piv", "ready"),)
 SUMMARY = ("firmware", "build", "protocol", "mode", "piv", "sensor", "fingerprints", "ota",
            "piv_auto_type", "piv_touch", "piv_visible")
 
-# Pairing runs only from this root-owned copy of tinytouch_piv.py (linux/README.md).
+# Pairing runs only from this root-owned copy of tinytouch_verify.py (linux/README.md).
 VERIFIER = "/usr/local/lib/tinytouch/tinytouch-verify"
 
 COLORS = {"off": 0, "blue": 1, "green": 2, "cyan": 3, "red": 4, "purple": 5, "yellow": 6,
@@ -86,7 +86,7 @@ def human_error(exc: Exception) -> str:
     if line in known:
         return known[line]
     if line.startswith("ERR LOCKED"):
-        return "The authorisation expired. Try again."
+        return "The authorization expired. Try again."
     return f"the device refused: {line}"
 
 
@@ -96,7 +96,7 @@ def confirm(word: str) -> None:
     except EOFError:
         answer = ""
     if answer.strip() != word:
-        raise CliError("cancelled; nothing was changed")
+        raise CliError("canceled; nothing was changed")
 
 
 def open_port(args: argparse.Namespace) -> Port:
@@ -142,7 +142,7 @@ def fits(finger: int, capacity: int) -> bool:
 
 
 def complete_others(groups: dict[int, int], pending: int, finger: int) -> list[int]:
-    """Fingers other than `finger` that can still authorise: a partial or pending one may be
+    """Fingers other than `finger` that can still authorize: a partial or pending one may be
     rolled back by the next enroll or delete."""
     return [n for n, views in groups.items() if n not in (finger, pending) and views == VIEWS]
 
@@ -285,7 +285,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
             raise CliError(f"finger {finger} is the last enrolled finger; with none, the device "
                            "grants AUTH without a touch. Use --force to delete it anyway")
         if last:
-            say("Warning: with no finger left, anyone holding the device can authorise it "
+            say("Warning: with no finger left, anyone holding the device can authorize it "
                 "without a touch.")
         confirm("delete")
         authorize(port, f"delete finger {finger}")
@@ -301,7 +301,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
 def cmd_piv_create(args: argparse.Namespace) -> int:
     """Upstream command_keys and the PIV part of command_setup, after enrollment rather than
-    before it, so the keys are never on a device that authorises without a touch."""
+    before it, so the keys are never on a device that authorizes without a touch."""
     port = open_port(args)
     try:
         status = device_status(port, sensor=True)
@@ -311,7 +311,7 @@ def cmd_piv_create(args: argparse.Namespace) -> int:
             raise CliError(f"the device already has PIV keys (piv={status.get('piv')}); new keys "
                            "need a factory reset, which this tool does not do")
         groups, _, _ = finger_inventory(port)
-        if int(status.get("fingerprints", "0")) < 1 or VIEWS not in groups.values():
+        if VIEWS not in groups.values():
             raise CliError("enroll a finger first (two are recommended): until then AUTH needs "
                            "no touch")
         say("This creates the device's PIV keys once. They cannot be replaced without a factory "
@@ -420,7 +420,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def cmd_pair(args: argparse.Namespace) -> int:
     """Check the device as this user, then hand over, through sudo, to the installed verifier's
-    --enrol: root writes /etc/tinytouch/keys only from code it owns, never from this
+    --pair: root writes /etc/tinytouch/keys only from code it owns, never from this
     user-writable checkout, so this command itself refuses to run as root."""
     if os.geteuid() == 0:
         raise CliError("run `tinytouch.py pair` as yourself, not as root: it starts the installed "
@@ -438,7 +438,7 @@ def cmd_pair(args: argparse.Namespace) -> int:
     if problems:
         raise CliError("the tinyTouch is not ready to pair: " + "; ".join(problems))
     try:
-        os.execvp("sudo", ["sudo", VERIFIER, "--enrol", "--user", args.user])
+        os.execvp("sudo", ["sudo", VERIFIER, "--pair", "--user", args.user])
     except OSError as exc:
         raise CliError(f"cannot run sudo: {exc.strerror}") from None
     return 1  # not reached: execvp replaced this process

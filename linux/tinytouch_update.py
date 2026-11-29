@@ -42,14 +42,14 @@ def download(url: str) -> bytes:
         return response.read()
 
 
-def fetch_release(version: str, get=download) -> tuple[bytes, dict]:
+def fetch_release(version: str, get=download) -> bytes:
     """The release's OTA image, checked against its manifest."""
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise UpdateError(f"not a stable release version: {version}")
     root = f"{RELEASES}/v{version}"
     manifest = json.loads(get(f"{root}/release-manifest.json"))
     ota = manifest.get("ota") if isinstance(manifest, dict) else None
-    if manifest.get("version") != version or not isinstance(ota, dict):
+    if not isinstance(ota, dict) or manifest.get("version") != version:
         raise UpdateError("the release manifest does not describe this version's OTA image")
     name, size, digest = ota.get("file"), ota.get("size"), ota.get("sha256")
     if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+\.bin", name)
@@ -59,7 +59,7 @@ def fetch_release(version: str, get=download) -> tuple[bytes, dict]:
     image = get(f"{root}/{name}")
     if len(image) != size or hashlib.sha256(image).hexdigest() != digest:
         raise UpdateError("the downloaded image does not match the release manifest")
-    return image, manifest
+    return image
 
 
 def signing_key_sha256(image: bytes) -> str:
@@ -103,7 +103,7 @@ def stage(port: Port, image: bytes, say=print) -> None:
     # An interrupted earlier upload may still hold the OTA session; aborting it is safe because
     # the running firmware lives in the other slot.
     port.command("OTA ABORT", 4, check=False)
-    say("Authorising (touch the sensor if it asks; a unit with no fingers needs none)...")
+    say("Authorizing (touch the sensor if it asks; a unit with no fingers needs none)...")
     port.command("AUTH", 30)
     token = secrets.token_hex(16)
     digest = hashlib.sha256(image).hexdigest()
@@ -137,7 +137,7 @@ def stage(port: Port, image: bytes, say=print) -> None:
 def is_downgrade(device: str | None, version: str) -> bool:
     """Whether `version` is older than the device's firmware. A device version that is not
     X.Y.Z (a development build) counts as newer, so replacing it needs the user's say-so."""
-    match = re.match(r"([0-9]+)\.([0-9]+)\.([0-9]+)", device or "")
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", device or "")
     if not match:
         return True
     return tuple(map(int, match.groups())) > tuple(map(int, version.split(".")))
@@ -146,7 +146,7 @@ def is_downgrade(device: str | None, version: str) -> bool:
 def run(args) -> int:
     """`tinytouch.py update`: args.version, args.port, args.check, args.allow_downgrade."""
     try:
-        image, _ = fetch_release(args.version)
+        image = fetch_release(args.version)
         check_image(image)
         print(f"Image v{args.version}: {len(image)} bytes, sha256 "
               f"{hashlib.sha256(image).hexdigest()}, signed with upstream's release key.")

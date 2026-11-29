@@ -1,4 +1,4 @@
-"""Session behaviour of the serial link: events, timeouts, hang-ups, re-enumeration, DTR."""
+"""Session behavior of the serial link: events, timeouts, hang-ups, re-enumeration, DTR."""
 
 import sys
 import tempfile

@@ -3,7 +3,7 @@
 
 `pam_exec ... stdout` runs this once per authentication. It asks the tinyTouch's PIV card
 to sign a fresh challenge with its 9A key, which the firmware allows only for a few seconds after
-an enrolled finger touches the sensor, checks the signature against the user's enrolled key, and
+an enrolled finger touches the sensor, checks the signature against the user's paired key, and
 checks that the window was a touch's (challenge). Exit 0 means verified; any other exit sends PAM
 on to the password. Installed root-owned as INSTALLED (below); see linux/README.md.
 """
@@ -14,7 +14,7 @@ import sys
 PR_SET_PDEATHSIG, PR_SET_DUMPABLE = 1, 4
 
 
-def resident_argv(argv: list[str]) -> bool:
+def listener_argv(argv: list[str]) -> bool:
     """Whether `argv` asks for --timeout 0 (the last --timeout counts, as for argparse)."""
     value = None
     for at, arg in enumerate(argv):
@@ -31,10 +31,10 @@ def resident_argv(argv: list[str]) -> bool:
 def isolate(argv: list[str] | None = None) -> dict:
     """The first thing the program does. pam_exec's `stdout` joins stderr to the pipe it shows
     the user, so fd 2 goes to /dev/null before a traceback can reach it. The environment is
-    emptied before any library reads it (libpcsclite honours PCSCLITE_CSOCK_NAME, OpenSSL
+    emptied before any library reads it (libpcsclite honors PCSCLITE_CSOCK_NAME, OpenSSL
     OPENSSL_CONF) and returned for the PAM_* values. A listener stops being dumpable here, before
     the slow imports; guard() sets it again once the arguments are parsed."""
-    if resident_argv(sys.argv[1:] if argv is None else argv):
+    if listener_argv(sys.argv[1:] if argv is None else argv):
         import ctypes
         ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
     try:
@@ -103,8 +103,8 @@ READER_POLL = 0.25  # seconds between looks for the reader while pcscd brings it
 READER_WAIT = 2.0  # seconds to wait for pcscd, and for a reader that is busy or coming up
 DEFAULT_TIMEOUT = 10.0  # seconds; sudo's and polkit's PAM lines give no --timeout (a test keeps it so)
 WATCHDOG_MARGIN = 5  # seconds the watchdog allows past the wait before it kills the verifier
-ENROL_TIMEOUT = 30.0
-# --timeout 0, resident: listening until PAM goes away (the lock screen).
+PAIR_TIMEOUT = 30.0
+# --timeout 0, the listener: listening until PAM goes away (the lock screen).
 ABSENT_POLL = 0.5  # seconds between looks at sysfs while the device is away (2 Hz)
 BACKOFF = (0.5, 10.0)  # a refused context or connection is retried after this, doubling
 BAD_PAUSE = 2.0  # seconds before the next challenge after a bad signature
@@ -170,7 +170,7 @@ class Malformed(Exception):
 
 
 class NotFound(Exception):
-    """No tinyTouch with an enrolled key: the exit code and the logged reason."""
+    """No tinyTouch with a paired key: the exit code and the logged reason."""
 
     def __init__(self, code: int, reason: str):
         super().__init__(reason)
@@ -181,10 +181,10 @@ class NotFound(Exception):
 # text), the event's key=value line as MESSAGE and each value as a TINYTOUCH_<KEY> field; the
 # syslog line alone if the journal call fails. Never the nonce, the signature or a key.
 MESSAGE_IDS = {
-    "waiting": "1ec68ffaa9ba47968cdeb372a343db0a",  # the prompt is shown; resident: listening
-    "paused": "2b2a629d3f42442ab45e63dbd124e147",  # resident: listening stopped until it can resume
-    "refused": "5bafb9f797004f2d8f1c2e42d4c6b315",  # resident: a touch refused, listening goes on
-    "capped": "0232df50600947b4909320165b054f26",  # resident: too many bad signatures, no more
+    "waiting": "1ec68ffaa9ba47968cdeb372a343db0a",  # the prompt is shown; listener: listening
+    "paused": "2b2a629d3f42442ab45e63dbd124e147",  # listener: listening stopped until it can resume
+    "refused": "5bafb9f797004f2d8f1c2e42d4c6b315",  # listener: a touch refused, listening goes on
+    "capped": "0232df50600947b4909320165b054f26",  # listener: too many bad signatures, no more
     "result": "fb7baa3bb7584ab9b96b41f482e4c30e",  # the run's outcome
     "stale_window": "ac9fe554729a4fbd9322c3faaadaeebc",  # a touch made before the prompt
     "paired": "7284f71682d54774a563af5e3ca2cee5",  # pairing wrote a key file
@@ -230,21 +230,21 @@ def on_term(signum, frame) -> None:
     raise ParentGone()
 
 
-def guard(timeout: float, resident: bool = False) -> None:
+def guard(timeout: float, listener: bool = False) -> None:
     """Make sure the verifier can never hold PAM up. Ignored signals and the mask survive exec, so
     SIGALRM is reset and unblocked before the `alarm` that kills a verifier stuck in the
-    smart-card library (resident: the HEARTBEAT, re-armed every loop). PAM's death sends SIGTERM,
+    smart-card library (the listener: the HEARTBEAT, re-armed every loop). PAM's death sends SIGTERM,
     which unwinds through the `finally` blocks (the tty's echo comes back); an orphan would take
     the user's next touch. A listener is not dumpable, as kscreenlocker's worker, so no other
     process of the user can attach to it and force a result."""
     libc = ctypes.CDLL(None, use_errno=True)
-    if resident:
+    if listener:
         libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
     parent = getppid()
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.signal(signal.SIGTERM, on_term)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM, signal.SIGTERM})
-    if resident:
+    if listener:
         alarm(HEARTBEAT)
     elif timeout:
         alarm(math.ceil(timeout) + WATCHDOG_MARGIN)
@@ -617,7 +617,7 @@ def failure(rc: int) -> Gone:
 
 
 class Card:
-    """One tinyTouch reader, shared or (resident) exclusive. Every exchange runs inside a
+    """One tinyTouch reader, shared or (the listener) exclusive. Every exchange runs inside a
     transaction: the firmware's chaining and GET RESPONSE buffers are global, so no other client
     may interleave. A shared card reconnects after a reset."""
 
@@ -782,7 +782,7 @@ def read_reader(context: int, name: str,
 
 def find_card(context: int, keys: dict[bytes, rsa.RSAPublicKey],
               deadline: float) -> tuple[Card, bytes]:
-    """The tinyTouch whose 9A key is enrolled. NotFound: NO_KEY if every reader holds another
+    """The tinyTouch whose 9A key is paired. NotFound: NO_KEY if every reader holds another
     key, ABSENT if none answered before `deadline` ("busy": the lock screen holds it)."""
     mismatched: set[str] = set()
     busy = False
@@ -1039,7 +1039,7 @@ class Listener:
             self.drop(None, context=True)
 
     def acquire(self) -> None:
-        """Connect to the reader whose key is enrolled, or wait for one; NotFound(NO_KEY) if
+        """Connect to the reader whose key is paired, or wait for one; NotFound(NO_KEY) if
         every tinyTouch reader holds another key or none. A failing reader is tried again after
         a back-off; a held one with one `paused` event (busy) for as long as it stays held."""
         if self.context is None:
@@ -1141,7 +1141,7 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
     if user is None:
         return finish(NO_KEY, "user")
     where = locality()
-    if where != "local":  # with --timeout 0, a run ends only on 0, 3 or 4
+    if where != "local":
         return finish(PASSWORD if timeout else CONFIG, where)
     if not timeout and not is_trusted(PAM_CONFDIR / FAILLOCK_SERVICE, 0o644):
         return finish(CONFIG, "faillock_file")
@@ -1158,7 +1158,7 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
         except ConfigError:
             return finish(CONFIG, "key_file")
         if keys is None:
-            return finish(NO_KEY, "not_enrolled")
+            return finish(NO_KEY, "not_paired")
         if not timeout:
             load_scard()
             try:
@@ -1175,9 +1175,9 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
             return finish(ABSENT, "pcscd")
         card = None
         try:
-            enrolled = {spki(k): k for k in keys}
+            paired = {spki(k): k for k in keys}
             try:
-                card, der = find_card(context, enrolled, start + READER_WAIT)
+                card, der = find_card(context, paired, start + READER_WAIT)
             except NotFound as missing:
                 return finish(missing.code, missing.reason)
             def note(event: str) -> None:
@@ -1185,7 +1185,7 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
 
             with echo_off(tty):
                 try:
-                    code, reason = await_touch(card, enrolled[der],
+                    code, reason = await_touch(card, paired[der],
                                                Waiter(tty, start + timeout, parent), prompt, note)
                 except Malformed:
                     code, reason = BAD_SIGNATURE, "malformed"
@@ -1204,13 +1204,13 @@ def verify(timeout: float, env: dict, fields: dict) -> int:
             os.close(tty)
 
 
-# Pairing (enrolment), run as root from the installed copy.
+# Pairing, run as root from the installed copy.
 
 def say(text: str) -> None:
     print(text, flush=True)
 
 
-def enrolled_owners(der: bytes) -> set[str]:
+def paired_owners(der: bytes) -> set[str]:
     """Users whose key file already holds this key."""
     owners = set()
     for path in sorted(KEY_DIR.glob("*.pem")) if KEY_DIR.is_dir() else []:
@@ -1338,7 +1338,7 @@ def back_up_files(names: list[str]) -> int:
     return OK
 
 
-def enrol(name: str | None, timeout: float) -> int:
+def pair(name: str | None, timeout: float) -> int:
     if geteuid() != 0:
         say(f"error: pairing writes {KEY_DIR}; run it as root")
         return CONFIG
@@ -1379,7 +1379,7 @@ def enrol(name: str | None, timeout: float) -> int:
             say("error: the card has no RSA-2048 key in slot 9A (run piv-create first)")
             return NO_KEY
         say(f"tinyTouch key: SHA256:{key_id(der)}")
-        owners = enrolled_owners(der)
+        owners = paired_owners(der)
         if owners - {name}:
             say(f"error: this key is already paired with {', '.join(sorted(owners - {name}))}; "
                 "one key belongs to one user")
@@ -1447,14 +1447,14 @@ def timeout_value(text: str) -> float:
 
 
 def parser() -> Parser:
-    top = Parser(prog=IDENT, add_help=False, allow_abbrev=False,  # as resident_argv reads it
+    top = Parser(prog=IDENT, add_help=False, allow_abbrev=False,  # as listener_argv reads it
                  description=__doc__.splitlines()[0])
     top.add_argument("--timeout", type=timeout_value, default=None,
                      help=f"seconds to wait for a touch (default {DEFAULT_TIMEOUT:g}; "
                           "0: until PAM goes away)")
-    top.add_argument("--enrol", action="store_true",
+    top.add_argument("--pair", action="store_true",
                      help="as root: pair the attached tinyTouch with --user")
-    top.add_argument("--user", help="the user to pair (with --enrol)")
+    top.add_argument("--user", help="the user to pair (with --pair)")
     top.add_argument("--back-up", nargs="+", metavar="FILE",
                      help="as root: save copies of FILEs in a new backup folder")
     top.add_argument("--help", action="store_true", help="show this help")
@@ -1471,22 +1471,22 @@ def main(argv: list[str], env: dict, *, guarded: bool = False) -> int:
         except Usage:
             log("result", syslog.LOG_ERR, result=RESULTS[CONFIG], reason="arguments")
             return CONFIG
+        if "PAM_TYPE" in env and (args.help or args.back_up or args.pair):
+            return CONFIG  # under PAM, only a touch is ever verified
         if args.help:
             print(parser().format_help(), end="", flush=True)
-            return PASSWORD if "PAM_TYPE" in env else OK  # never a success under PAM
+            return OK
         if args.back_up:
-            if "PAM_TYPE" in env:
-                return CONFIG
             return back_up_files(args.back_up)
-        if args.enrol:
-            timeout = ENROL_TIMEOUT if args.timeout is None else args.timeout
+        if args.pair:
+            timeout = PAIR_TIMEOUT if args.timeout is None else args.timeout
             if guarded:
                 guard(timeout)
-            return enrol(args.user, timeout)
+            return pair(args.user, timeout)
         timeout = DEFAULT_TIMEOUT if args.timeout is None else args.timeout
-        fields["mode"] = "timed" if timeout else "resident"
+        fields["mode"] = "timed" if timeout else "listener"
         if guarded:
-            guard(timeout, resident=not timeout)
+            guard(timeout, listener=not timeout)
         return verify(timeout, env, fields)
     except ParentGone:
         log("result", result_priority(PASSWORD), **fields, result=RESULTS[PASSWORD],

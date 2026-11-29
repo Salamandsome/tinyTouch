@@ -1,5 +1,5 @@
 """Stand-ins for the C libraries the verifier reaches through ctypes, shaped like its wrapper
-classes (tinytouch_piv.Systemd, tinytouch_piv.Pam): sd-login answers come from attributes,
+classes (tinytouch_verify.Systemd, tinytouch_verify.Pam): sd-login answers come from attributes,
 journal entries are kept in a list and PAM results are given in advance, so no test asks the
 real logind, writes to the real journal or reads the real faillock tally."""
 

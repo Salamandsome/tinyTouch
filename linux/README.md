@@ -1,55 +1,26 @@
 # tinyTouch on Linux
 
-An unofficial Linux port, maintained in a fork; upstream tinyTouch does not support it. Host
-support is in progress. Needs Python 3.10 or newer; `tinytouch.py update` also needs
-`python-cryptography`.
+An unofficial Linux port, maintained in a fork; upstream tinyTouch does not support it. It sets
+up the device over its serial port and lets a touch approve `sudo`, polkit dialogs and Plasma's
+lock screen, while the password always still works.
+
+Written for and tested on Arch Linux with KDE Plasma 6; other distributions need other package
+names and paths. Needs Python 3.10 or newer and the packages
+`ccid opensc pcsc-tools python-pyscard python-cryptography`. Commands are run from the
+repository's root.
 
 ## Device access
 
 `udev/70-tinytouch.rules` gives the logged-in user the device's serial port and keeps
-ModemManager off it. `udev/93-tinytouch-power.rules` keeps the device out of USB autosuspend:
-the firmware reconnects over USB whenever the device wakes from suspend, dropping the smart card
-and the serial port for a moment, and the `ccid` package's own rule would otherwise
-re-enable autosuspend for it.
+ModemManager off it. `udev/93-tinytouch-power.rules` keeps the device out of USB autosuspend,
+which would drop it for a moment at every wake.
 
     sudo install -m 0644 linux/udev/70-tinytouch.rules linux/udev/93-tinytouch-power.rules /etc/udev/rules.d/
     sudo udevadm control --reload
 
-then replug the tinyTouch. To remove the rule:
+then replug the tinyTouch. To remove the rules:
 
     sudo rm /etc/udev/rules.d/70-tinytouch.rules /etc/udev/rules.d/93-tinytouch-power.rules && sudo udevadm control --reload
-
-## Updating the firmware
-
-    python3 linux/tinytouch.py update 0.1.34 --check   # download, verify, read status; writes nothing
-    python3 linux/tinytouch.py update 0.1.34           # upload, then replug the tinyTouch
-
-The release is checked against its manifest and upstream's release key before anything is sent.
-The device checks the hash and signature again and switches only when both pass. It goes back to
-the old firmware only if the new one fails before it finishes starting; firmware that starts but
-then misbehaves stays. The update does not touch settings, fingerprints or keys. A unit with fingerprints
-enrolled asks for a touch first. A release older than the device's firmware needs
-`--allow-downgrade`.
-
-## Smart card (pcscd)
-
-The PC talks to the device's PIV smart card through `pcscd` and the `ccid` driver (packages
-`ccid opensc pcsc-tools python-pyscard`). The stock driver does not list the tinyTouch's USB ID,
-so `pcsc/make-driver-bundle.py` writes a driver directory with it added, and a `pcscd` drop-in
-points there; nothing under `/usr` is changed.
-
-    sudo systemctl enable --now pcscd.socket
-    sudo python3 linux/pcsc/make-driver-bundle.py /etc/tinytouch/pcsc-drivers
-    sudo install -D -m 0644 linux/pcsc/pcscd-tinytouch.conf /etc/systemd/system/pcscd.service.d/tinytouch.conf
-    sudo systemctl daemon-reload
-    sudo systemctl restart pcscd.service
-
-Re-run the `python3` line after a `ccid` upgrade, then restart `pcscd.service` again.
-`pcsc_scan -r` then lists the reader and `pkcs15-tool --list-certificates` shows the two
-certificates. While the drop-in is in place `pcscd` reads drivers only from that directory, so
-a reader whose driver is another package would stop working; none is handled yet. To undo:
-remove the drop-in and `/etc/tinytouch/pcsc-drivers`, run `daemon-reload` and restart
-`pcscd.service`; disable `pcscd.socket` only if it was enabled for this.
 
 ## Setting up the device
 
@@ -65,71 +36,70 @@ port, does its job and closes it; close any other program using the port first.
     python3 linux/tinytouch.py config            # all settings; `config NAME [VALUE]`
     python3 linux/tinytouch.py logs              # recent device log
 
-`--port /dev/ttyACMn` picks the device when several are attached; the tool refuses a node that is
-not an attached tinyTouch. Commands that change something ask for a touch on the sensor first.
+With several devices attached, name one before the command:
+`python3 linux/tinytouch.py --port /dev/ttyACM1 status`. Commands that change something ask for
+a touch on the sensor first. After such a touch the device stays authorized for about two
+minutes, and during that time any program running as you can change it without a touch.
 
-After any command that asked for a touch, the device stays authorised for about two minutes.
-During that time any program running as you can change the device without a touch.
+The tool is written for firmware 0.1.34 (`status` shows the device's). To update older firmware:
 
-`piv_touch` and the device mode cannot be set with this tool; both are already right on a stock
-unit (`status --check` shows them).
+    python3 linux/tinytouch.py update 0.1.34 --check   # download, verify, read status; writes nothing
+    python3 linux/tinytouch.py update 0.1.34           # upload, then replug the tinyTouch
 
-Recommended order on a new device:
+The release is checked against its manifest and upstream's release key before anything is sent,
+and the update does not touch settings, fingerprints or keys. A release older than the device's
+firmware needs `--allow-downgrade`.
+
+On a new device:
 
 1. `status --check` passes, or lists what fails (`config piv_auto_type off` fixes
    `piv_auto_type`, for example).
-2. `enroll` twice, with two different fingers. Follow the prompts: four views of the finger,
-   each touched twice. Until the first finger is enrolled the device approves changes without
-   a touch.
+2. `enroll` twice, with two different fingers. Until the first finger is enrolled the device
+   approves changes without a touch.
 3. `piv-create`, once two fingers are enrolled.
 
 What cannot be undone:
 
 - `piv-create` runs once. New keys need a factory reset, which also erases the fingers and
-  settings; this tool does not offer one. It asks you to type `create` first.
+  settings; this tool does not offer one.
 - `enroll --replace` deletes the finger's old views before capturing new ones, and `delete`
-  removes a finger. Both ask you to type a word first, and refuse to remove the last enrolled
-  finger unless given `--force`: with no finger enrolled, the device approves changes without
-  a touch.
+  removes a finger. Both refuse to remove the last enrolled finger unless given `--force`: with
+  no finger enrolled, the device approves changes without a touch.
 
-An enrollment that is interrupted (Ctrl-C, timeout, unplug) is rolled back by the device; the
-other fingers are not changed.
+## Smart card (pcscd)
+
+The PC talks to the device's smart card through `pcscd` and the `ccid` driver. The stock driver
+does not list the tinyTouch, so `pcsc/make-driver-bundle.py` writes a driver directory with it
+added, and a `pcscd` drop-in points there; nothing under `/usr` is changed.
+
+    sudo systemctl enable --now pcscd.socket
+    sudo python3 linux/pcsc/make-driver-bundle.py /etc/tinytouch/pcsc-drivers
+    sudo install -D -m 0644 linux/pcsc/pcscd-tinytouch.conf /etc/systemd/system/pcscd.service.d/tinytouch.conf
+    sudo systemctl daemon-reload
+    sudo systemctl restart pcscd.service
+
+`pcsc_scan -r` then lists the reader. Re-run the `python3` line after a `ccid` upgrade, then
+restart `pcscd.service` again. While the drop-in is in place `pcscd` reads drivers only from
+that directory, so a reader whose driver comes from another package stops working. To undo:
+remove the drop-in and `/etc/tinytouch/pcsc-drivers`, run `daemon-reload` and restart
+`pcscd.service`.
 
 ## Fingerprint for sudo
 
 With this set up, `sudo` asks for a touch on the tinyTouch before it asks for your password. The
-check is done by `tinytouch_piv.py`, run by PAM's stock `pam_exec` module: it sends the device's
-smart card a fresh random challenge, which the card signs with its 9A key only in the few
-seconds after an enrolled finger touched the sensor, and checks the signature against the public
-key paired with your user. The password always works too. Needs `python-pyscard` and
-`python-cryptography`, and the smart-card setup above.
+check is done by `linux/tinytouch_verify.py`, run by PAM's stock `pam_exec` module: it sends the
+device's smart card a fresh random challenge, which the card signs only in the few seconds after
+an enrolled finger touched the sensor, and checks the signature against the public key paired
+with your user. Needs the device set up and the smart-card setup above.
 
 ### Install
 
 Root runs the verifier, so it is installed as a root-owned copy outside this checkout, and the
-PAM lines name that copy. The first time:
+PAM lines name that copy:
 
     sudo install -d -m 0755 /usr/local/lib/tinytouch /usr/local/lib/tinytouch/pam.d /etc/tinytouch /etc/tinytouch/keys
-    sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify
+    sudo install -m 0755 linux/tinytouch_verify.py /usr/local/lib/tinytouch/tinytouch-verify
     sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
-
-`pam.d/` is the verifier's own PAM directory, used only by the lock screen (below). To update
-the installed copy after updating the checkout (the new verifier saves the installed files in a
-backup folder, then `mv` swaps it in whole):
-
-    sudo install -m 0755 linux/tinytouch_piv.py /usr/local/lib/tinytouch/tinytouch-verify.new && \
-    sudo /usr/local/lib/tinytouch/tinytouch-verify.new --back-up /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/pam.d/tinytouch-faillock /usr/local/lib/tinytouch/pam.d/other && \
-    sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify && \
-    sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
-
-To go back, put the saved verifier from the backup folder that `--back-up` printed in place the
-same way, and check it with `cmp`:
-
-    sudo install -m 0755 <backup folder>/tinytouch-verify /usr/local/lib/tinytouch/tinytouch-verify.new && \
-    sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify && \
-    sudo cmp <backup folder>/tinytouch-verify /usr/local/lib/tinytouch/tinytouch-verify
-
-The other saved files go back with `sudo install -m 0644`, each checked with `cmp` too.
 
 ### Pair
 
@@ -137,141 +107,98 @@ Pairing records the device's public key as yours in `/etc/tinytouch/keys/USER.pe
 
     python3 linux/tinytouch.py pair --user "$USER"
 
-Run it as yourself, not as root. It checks the device over its serial port (`status --check`
-passing, keys made, a finger enrolled), then runs
-`sudo /usr/local/lib/tinytouch/tinytouch-verify --enrol --user NAME`. The verifier shows the
-key's SHA-256 fingerprint and asks for one touch, checked as `sudo` will check it. A key already
-paired with another user is refused. An earlier key file for the same user is replaced and kept
-in a new backup folder (below), under `keys/`. After a factory reset, run `piv-create` and pair
-again.
+Run it as yourself, not as root. It checks the device, then runs the installed verifier through
+`sudo`, which shows the key's SHA-256 fingerprint and asks for one touch. A key already paired
+with another user is refused. After a factory reset, run `piv-create` and pair again.
 
-To try it without touching PAM (exit status 0 means verified):
+To try a touch before changing any PAM file:
 
     sudo env PAM_TYPE=auth PAM_USER="$USER" PAM_SERVICE=tinytouch-test /usr/local/lib/tinytouch/tinytouch-verify; echo $?
 
-(`$status` instead of `$?` in fish.)
-
-### Backups
-
-The steps below save each file they replace in a new backup folder,
-`/var/lib/tinytouch/backup/<UTC time>/`, readable by root only, and kept until you delete it.
-The installed verifier makes it: `sudo /usr/local/lib/tinytouch/tinytouch-verify --back-up FILE...`
-saves each file there with its mode, and prints where each copy went.
+It prints its prompt and waits; touch the sensor, and `0` means verified (`$status` instead of
+`$?` in fish).
 
 ### The sudo PAM file
 
-The lines tinyTouch adds to a PAM file are kept in `linux/pam/`, one file per service.
-
-On Arch, `/etc/pam.d/sudo` belongs to the `sudo` package: once it is edited, an upgrade that
-changes it leaves the new version beside it as `sudo.pacnew`. Before changing it, open a root shell in another terminal (`sudo -i`) and keep it open until
-`sudo` has been tried in a new terminal. Save the current file in a backup folder:
+The lines tinyTouch adds to a PAM file are kept in `linux/pam-lines/`, one file per service.
+Before changing `/etc/pam.d/sudo`, open a root shell in another terminal (`sudo -i`) and keep it
+open until `sudo` has been tried in a new terminal. Save the current file; the command prints
+the backup folder, `/var/lib/tinytouch/backup/<UTC time>/`:
 
     sudo /usr/local/lib/tinytouch/tinytouch-verify --back-up /etc/pam.d/sudo
 
-Then, from the checkout's root, add the lines of `linux/pam/sudo` after the file's first line,
-`#%PAM-1.0`. The command stops if `linux/pam/sudo` is not there to read (another directory) and
-does nothing if the file already runs the verifier; `grep` then shows the lines in place:
+Then add the lines of `linux/pam-lines/sudo` after the file's first line. The command stops if
+it is run from another directory and does nothing if the file already runs the verifier; `grep`
+then shows the lines in place:
 
-    sudo sh -c 'set -e; test -r linux/pam/sudo; grep -q tinytouch-verify /etc/pam.d/sudo || sed -i "1r linux/pam/sudo" /etc/pam.d/sudo'
-    grep -Fxf linux/pam/sudo /etc/pam.d/sudo
+    sudo sh -c 'set -e; test -r linux/pam-lines/sudo; grep -q tinytouch-verify /etc/pam.d/sudo || sed -i "1r linux/pam-lines/sudo" /etc/pam.d/sudo'
+    grep -Fxf linux/pam-lines/sudo /etc/pam.d/sudo
 
 These two lines:
 
     auth		requisite	pam_faillock.so preauth
     auth		sufficient	pam_exec.so quiet quiet_log stdout seteuid /usr/local/lib/tinytouch/tinytouch-verify
 
-`requisite pam_faillock.so preauth` makes a locked-out user (too many wrong passwords; the limits
-are in `/etc/security/faillock.conf`) fail before the touch is offered.
-`sufficient pam_exec.so` lets a verified touch complete the authentication; anything else goes on
-to the password. For sudo and polkit alike the touch wait is 10 seconds, set by `DEFAULT_TIMEOUT`
-in `linux/tinytouch_piv.py`; to change it, edit that value and install the verifier again.
+The first makes a user locked out by faillock (too many wrong passwords) fail before the touch
+is offered. The second lets a verified touch approve; anything else goes on to the password.
+For sudo and polkit alike the touch wait is 10 seconds, set by `DEFAULT_TIMEOUT` in
+`linux/tinytouch_verify.py`; to change it, edit that value and install the verifier again. On
+Arch, an upgrade of the `sudo` package that changes this file leaves its version beside it as
+`sudo.pacnew`.
 
 ### What happens
 
 - With the device plugged in and paired, `sudo` shows
   `Touch tinyTouch to approve sudo, or press Enter for password.` A touch with an enrolled finger
   approves the command. Enter, or the end of the touch wait, brings the password prompt. Ctrl-C
-  takes effect when the wait ends. Anything typed while the touch line is shown is not
-  echoed and is discarded: type the password at the password prompt.
+  takes effect when the wait ends. Anything typed while the touch line is shown is discarded:
+  type the password at the password prompt.
 - Device unplugged, or not paired with you: the password prompt appears at once.
 - A touch made before the prompt appeared is not used: the prompt then begins
   `An earlier touch was ignored.` Touch again. One touch approves one request.
-- After a wrong password, `sudo` offers the touch again.
-- A touch starts sudo's timestamp exactly as a password does: later `sudo` commands in the same
-  terminal don't ask again for a while.
+- After a wrong password, `sudo` offers the touch again. A touch starts sudo's timestamp exactly
+  as a password does.
 - During a faillock lockout `sudo` shows neither the touch line nor a password prompt, and
-  fails, until the lockout ends. A timeout or Enter never counts as a failed attempt, and a touch does not reset the
-  count of wrong passwords.
+  fails, until the lockout ends. A timeout or Enter never counts as a failed attempt, and a
+  touch does not reset the count of wrong passwords.
 - `sudo` in an SSH session, and `sudo` with no terminal (cron, a service), never offer the
   touch. The SSH check is best-effort: anything outside a login session counts as local,
   including tmux (even started over SSH) and `systemd-run --user`.
-- If the verifier hangs, a watchdog kills it shortly after its wait ends.
-
-Each run's events go to the system journal (Events, below): `journalctl -t tinytouch-verify`.
+- If the verifier hangs, a watchdog kills it shortly after its wait ends. The terminal may then
+  not show what you type; `stty sane` (typed blind) or `reset` fixes it.
 
 ### Undo
 
-From the root shell, put the saved file back from its backup folder:
+From the root shell, put the saved file back and check it; `cmp` prints nothing when it is back:
 
     cp <backup folder>/sudo /etc/pam.d/sudo
-
-and check it; `cmp` prints nothing when the file is back:
-
     cmp /etc/pam.d/sudo <backup folder>/sudo
 
-To remove everything, first undo each PAM file (sudo's here, polkit's and the lock screen's
-below), the `pcscd` drop-in (Smart card, above) and the udev rules (Device access, above), then
-`rm -r /usr/local/lib/tinytouch /etc/tinytouch /var/lib/tinytouch`. This also deletes the backups,
-including the saved `sudo` file, and the smart-card driver directory.
-
-If `sudo` stops working and no root shell is open: `run0` (systemd's own elevation, which goes
-through polkit's PAM file rather than sudo's) gives a root shell.
-
-### Limits
-
-- This is our own code in the authentication path. It fails toward the password, but it has not
-  had an outside review.
-- The fingerprint sensor has no liveness detection, and its false-match rate is not published.
-- Wrong fingers are not counted or rate-limited by the host, which cannot see them; the device
-  only waits its `touch_cooldown_ms` between attempts (`tinytouch.py config touch_cooldown_ms`
-  shows it).
-- A factory reset erases the keys (the touch stops working until you run `piv-create` and pair
-  again) and turns `piv_auto_type` back on (`status --check` reports it).
-- A `tinytouch.py` command that asks for a touch also lets the card sign for a short time without
-  a new one. The verifier tells that window from a touch's and rejects it: a program running as
-  you can spend it, but cannot get `sudo` approved without a touch. With no finger enrolled, the
-  command needs no touch at all.
-- If the verifier ever hangs and its watchdog kills it, the terminal may be left not
-  showing what you type; `stty sane` (typed blind) or `reset` fixes it.
-- Two prompts waiting at once (two terminals, or `sudo` and a polkit dialog) race for one touch:
-  one of them gets it, or neither if one had only just started; touch again. The lock screen is the exception: while it
-  listens, it holds the card alone.
+If `sudo` stops working and no root shell is open, `run0` gives one: it goes through polkit's
+PAM file, not sudo's.
 
 ## Fingerprint for polkit
 
 polkit asks for authentication in a dialog, through its PAM service `polkit-1`: `pkexec`,
 `run0`, System Settings, Discover and other programs that ask through polkit. With the lines of
-`linux/pam/polkit-1` in that service, the dialog offers the touch too. Needs the sudo setup above
-(the installed verifier and pairing).
+`linux/pam-lines/polkit-1` in that service, the dialog offers the touch too. Needs the sudo
+setup above (the installed verifier and pairing).
 
 ### Install
 
 Keep a root shell open (`sudo -i`) until a polkit dialog has been tried: `run0` goes through
 polkit too, so it is no way back if this goes wrong. polkit's own file is
-`/usr/lib/pam.d/polkit-1`; a file of the same name in `/etc/pam.d` takes its place, and a stock
-system has none. From the checkout's root, write it as polkit's file with the lines of
-`linux/pam/polkit-1` after its first line. The command does nothing if `/etc/pam.d/polkit-1`
-exists, and installs nothing unless `linux/pam/polkit-1` could be read and its lines went in:
+`/usr/lib/pam.d/polkit-1`; a file of the same name in `/etc/pam.d` takes its place. The command
+writes that file as polkit's own with the lines of `linux/pam-lines/polkit-1` after its first
+line, and does nothing if `/etc/pam.d/polkit-1` exists:
 
-    sudo sh -c 'set -e; test -r linux/pam/polkit-1; test ! -e /etc/pam.d/polkit-1; t=$(mktemp); trap "rm -f $t" EXIT; sed "1r linux/pam/polkit-1" /usr/lib/pam.d/polkit-1 > "$t"; grep -q tinytouch-verify "$t"; install -m 0644 "$t" /etc/pam.d/polkit-1'
+    sudo sh -c 'set -e; test -r linux/pam-lines/polkit-1; test ! -e /etc/pam.d/polkit-1; t=$(mktemp); trap "rm -f $t" EXIT; sed "1r linux/pam-lines/polkit-1" /usr/lib/pam.d/polkit-1 > "$t"; grep -q tinytouch-verify "$t"; install -m 0644 "$t" /etc/pam.d/polkit-1'
     diff /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1
 
-`diff` shows the two added lines:
+`diff` shows the two added lines, which work as in sudo's file:
 
     auth       requisite    pam_faillock.so preauth
     auth       sufficient   pam_exec.so quiet quiet_log stdout /usr/local/lib/tinytouch/tinytouch-verify
-
-They work as in sudo's file. There is no `seteuid`: polkit's helper runs PAM as root.
 
 ### What happens
 
@@ -279,72 +206,53 @@ They work as in sudo's file. There is no `seteuid`: polkit's helper runs PAM as 
   `Touch tinyTouch or enter password to continue.`, and the password field is ready. A touch
   approves the action and the dialog closes. When the touch wait ends without a touch, the
   message becomes `Touch timed out. Enter password.` and the password works; if the touch fails
-  some other way (the device unplugged during the wait, a signature that does not check out), it
-  becomes `Touch failed. Enter password.` The dialog shows one message at a time.
+  some other way, it becomes `Touch failed. Enter password.`
 - Device unplugged, or not paired with you: the usual password dialog, at once.
-- There is no Enter to skip the wait (polkit gives the verifier no terminal). A password typed
-  during the wait is kept and checked when the wait ends. Enter on an empty password field
-  during the wait counts as one wrong password, toward faillock too.
+- There is no Enter to skip the wait. A password typed during the wait is kept and checked when
+  the wait ends. Enter on an empty password field during the wait counts as one wrong password,
+  toward faillock too.
 - A touch made before the message appeared is not used: the message then begins
   `An earlier touch was ignored.` Touch again.
 - Cancel closes the dialog, but its wait runs on to its end and grants nothing. Cancel counts as
-  one failed attempt toward faillock, as it does without tinyTouch. Each failed try the KDE agent
-  allows in one dialog starts a new wait. A dialog opened again, or a user switched in the dialog,
-  before an earlier wait ended may lose its first touch to that wait: touch again.
-- During a faillock lockout the dialog refuses the touch and the password alike until the
-  lockout ends.
-- The verifier cannot tell where a polkit request comes from, so `pkexec` or `run0` typed in an
-  SSH session waits for a touch at the desk too. The remote-session skip is a convenience, not a security
-  boundary: anyone with a shell as you can route a request to the desk, so polkit over SSH can
-  be approved by a touch.
+  one failed attempt toward faillock, as it does without tinyTouch. A dialog opened again before
+  an earlier wait ended may lose its first touch to that wait: touch again.
+- During a faillock lockout the dialog refuses the touch and the password alike.
+- `pkexec` or `run0` typed in an SSH session waits for a touch at the desk too: the verifier
+  cannot tell where a polkit request comes from. So a polkit request over SSH can be approved
+  by a touch.
 
 ### Undo
 
     sudo rm /etc/pam.d/polkit-1
 
-polkit then reads its own file again; `pacman -Qkk polkit` (as root) shows nothing altered. If
-polkit dialogs stop working and no root shell is open, `sudo` (its own PAM file) still works;
-`run0` does not, as it goes through polkit.
+polkit then reads its own file again. If polkit dialogs stop working and no root shell is open,
+`sudo` still works; `run0` does not, as it goes through polkit.
 
 ## Fingerprint at the lock screen
 
 Plasma's lock screen checks the password and, beside it, the PAM service `kde-fingerprint`. With
-the line of `linux/pam/kde-fingerprint` in that service, the lock screen listens for a touch while
-it is locked. Needs the sudo setup above (the installed verifier with its `pam.d/`, and pairing).
-The login screen (Plasma Login) uses its own services, so the first login still takes the
-password.
+the line of `linux/pam-lines/kde-fingerprint` in that service, the lock screen listens for a
+touch while it is locked. Needs the sudo setup above (the installed verifier with its `pam.d/`,
+and pairing). The login screen is not changed, so the first login still takes the password.
 
 ### Install
 
 Keep a root shell open on a text console (Ctrl-Alt-F3) while trying it: if the lock screen
-misbehaves, `loginctl unlock-sessions` there unlocks it. Bring the desktop back to the front for
-each try, as pcscd serves only the session in front. `/usr/lib/kscreenlocker_greet --testing`
-shows the lock screen in a window, without locking. From the checkout's root, write
-`/etc/pam.d/kde-fingerprint` as Plasma's file with the line of `linux/pam/kde-fingerprint` after
-its `pam_nologin.so` line. The command does nothing if the file exists, and installs nothing
-unless `linux/pam/kde-fingerprint` could be read and its line went in after that anchor:
+misbehaves, `loginctl unlock-sessions` there unlocks it. `/usr/lib/kscreenlocker_greet --testing`
+shows the lock screen in a window, without locking. The command writes
+`/etc/pam.d/kde-fingerprint` as Plasma's file with the line of `linux/pam-lines/kde-fingerprint`
+after its `pam_nologin.so` line, and does nothing if the file exists:
 
-    sudo sh -c 'set -e; test -r linux/pam/kde-fingerprint; test ! -e /etc/pam.d/kde-fingerprint; t=$(mktemp); trap "rm -f $t" EXIT; sed "/pam_nologin\.so/r linux/pam/kde-fingerprint" /usr/lib/pam.d/kde-fingerprint > "$t"; grep -q tinytouch-verify "$t"; install -m 0644 "$t" /etc/pam.d/kde-fingerprint'
+    sudo sh -c 'set -e; test -r linux/pam-lines/kde-fingerprint; test ! -e /etc/pam.d/kde-fingerprint; t=$(mktemp); trap "rm -f $t" EXIT; sed "/pam_nologin\.so/r linux/pam-lines/kde-fingerprint" /usr/lib/pam.d/kde-fingerprint > "$t"; test "$(grep -c tinytouch-verify "$t")" = 1; install -m 0644 "$t" /etc/pam.d/kde-fingerprint'
     diff /usr/lib/pam.d/kde-fingerprint /etc/pam.d/kde-fingerprint
 
 `diff` shows the one added line:
 
     auth       [success=done default=die]  pam_exec.so          quiet quiet_log stdout /usr/local/lib/tinytouch/tinytouch-verify --timeout 0
 
-`--timeout 0` makes the verifier listen until the lock screen ends it.
-`[success=done default=die]` makes the line decide alone: Plasma's `pam_faillock.so` and
-`pam_fprintd.so` lines after it do not run. Faillock is checked by the verifier itself at each
-touch, through its own PAM service `tinytouch-faillock` in its `pam.d/`:
-
-    auth required pam_faillock.so preauth silent nodelay
-
-So its limits are faillock's own (`/etc/security/faillock.conf`), not options on other PAM
-lines. The `other` file beside it refuses everything else:
-
-    auth required pam_deny.so
-    account required pam_deny.so
-    password required pam_deny.so
-    session required pam_deny.so
+With `--timeout 0` the verifier listens until the lock screen ends it. The line decides alone,
+so the verifier asks faillock itself at each touch, and faillock's own limits apply
+(`/etc/security/faillock.conf`).
 
 Leave `[Authenticators] Fingerprint=true` out of `kscreenlockerrc`: it would let you pick
 fingerprint as the lock screen's only method, which it then remembers, and while it is picked
@@ -356,70 +264,84 @@ the password is not checked.
   listens: touch an enrolled finger to unlock, or type the password as before. Before that first
   wake nothing listens, and a touch then is spent: touch again after waking. Nothing on the lock
   screen mentions the touch.
-- The device can be unplugged and plugged back, and the PC can sleep and wake, while locked;
-  touch works afterwards without unlocking first. A touch made while the device was away is
-  spent.
-- A faillock lockout (too many wrong passwords) blocks the touch too, until the lockout ends;
-  then touch works again within the same lock.
+- The device can be unplugged and plugged back while locked; touch works afterwards. A touch
+  made while the device was away is spent.
+- A faillock lockout blocks the touch too, until the lockout ends.
 - After several signatures in one lock that do not check out, the touch stops working for that
   lock; the password still works.
-- While the lock screen listens, it holds the card alone: a `sudo` or polkit request made while
-  locked (a timer, tmux, SSH, a dialog hidden behind the lock screen) finds the card busy and
-  goes to the password after a moment (logged `reason=busy`). A
-  wait that held the card first is waited for, until it ends.
-- The verifier runs as you there, so its events land in your own journal
-  (`journalctl --user -t tinytouch-verify`).
+- While the lock screen listens, it holds the card alone: a `sudo` or polkit request made then
+  finds the card busy and goes to the password after a moment. Another smart-card program that
+  keeps the card open keeps the lock screen from listening until it lets go.
 
 ### Undo
 
     sudo rm /etc/pam.d/kde-fingerprint
 
-The next lock reads Plasma's own file again; `pacman -Qkk kscreenlocker` (as root) shows nothing
-altered. If the lock screen ever refuses both touch and password, log in on a text console
-(Ctrl-Alt-F3) and run `sudo loginctl unlock-sessions`.
+The next lock reads Plasma's own file again. If the lock screen ever refuses both touch and
+password, log in on a text console (Ctrl-Alt-F3) and run `sudo loginctl unlock-sessions`.
 
-### Limits
+## Updating the verifier
 
-- Before the first wake nothing holds the card, so a touch then could approve a request hidden
-  behind the lock screen.
-- `kde-fingerprint` is fprintd's service: a fingerprint reader handled by fprintd would be
-  passed over by this line.
-- Another smart-card program that keeps the card open for long keeps the lock screen from
-  listening until it lets go; the journal then shows a `paused` event with reason `busy`.
+After updating the checkout, save the installed copy and swap the new one in whole:
 
-## Events, for trays
+    sudo install -m 0755 linux/tinytouch_verify.py /usr/local/lib/tinytouch/tinytouch-verify.new && \
+    sudo /usr/local/lib/tinytouch/tinytouch-verify.new --back-up /usr/local/lib/tinytouch/tinytouch-verify /usr/local/lib/tinytouch/pam.d/tinytouch-faillock /usr/local/lib/tinytouch/pam.d/other && \
+    sudo mv /usr/local/lib/tinytouch/tinytouch-verify.new /usr/local/lib/tinytouch/tinytouch-verify && \
+    sudo install -m 0644 linux/pam.d/tinytouch-faillock linux/pam.d/other /usr/local/lib/tinytouch/pam.d/
 
-The verifier sends each event to the journal with `SYSLOG_IDENTIFIER=tinytouch-verify` and
-facility `authpriv`, so `journalctl -t tinytouch-verify` shows them. Each kind of event has a
-fixed `MESSAGE_ID`, so a program can match it without reading the text:
+`--back-up` prints the backup folder. To go back, install the saved files from it the same way.
+Backup folders are readable by root only and kept until you delete them; pairing saves a key
+file it replaces in one too.
+
+## Events
+
+The verifier sends each event to the journal with `SYSLOG_IDENTIFIER=tinytouch-verify`:
+`journalctl -t tinytouch-verify` shows those of `sudo` and polkit, and
+`journalctl --user -t tinytouch-verify` those of the lock screen. Each kind of event has a fixed
+`MESSAGE_ID`, so a program such as a tray can match it without reading the text:
 
 | Event | `MESSAGE_ID` | Sent when |
 |---|---|---|
-| waiting | `1ec68ffaa9ba47968cdeb372a343db0a` | the prompt is shown: a wait for a touch starts, or a listener starts or resumes listening |
-| paused | `2b2a629d3f42442ab45e63dbd124e147` | a listener stops listening until it can go on (`REASON`: `absent`, `removed`, `pcscd`), or finds another program holding the card (`busy`) |
-| refused | `5bafb9f797004f2d8f1c2e42d4c6b315` | a listener refuses a touch and goes on listening |
-| capped | `0232df50600947b4909320165b054f26` | a listener has had too many bad signatures and sends no more challenges (it keeps the card) |
+| waiting | `1ec68ffaa9ba47968cdeb372a343db0a` | the prompt is shown: a wait for a touch starts, or the lock screen's listener starts or resumes |
+| paused | `2b2a629d3f42442ab45e63dbd124e147` | the listener stops until it can go on (`REASON`: `absent`, `removed`, `pcscd`, or `busy` when another program holds the card) |
+| refused | `5bafb9f797004f2d8f1c2e42d4c6b315` | the listener refuses a touch and goes on listening |
+| capped | `0232df50600947b4909320165b054f26` | the listener has had too many bad signatures and stops asking |
 | result | `fb7baa3bb7584ab9b96b41f482e4c30e` | the run ends |
 | stale_window | `ac9fe554729a4fbd9322c3faaadaeebc` | a touch made before the prompt was discarded |
 | paired | `7284f71682d54774a563af5e3ca2cee5` | pairing wrote a key file |
 
-A listener is a verifier run with `--timeout 0`: it listens until PAM goes away rather than for
-a set time (the lock screen's). `MESSAGE` is the event's `key=value` line, and each key
-also comes as its own field, `TINYTOUCH_<KEY>`: `SERVICE`, `USER` and `TTY` (as PAM gave them),
-`MODE` (`timed`, or `resident` for a listener), and as the kind has them `EVENT`, `TIMEOUT` (the
-wait, in seconds), `RESULT`, `REASON` (for example `verified` or `timeout`), `KEY` (the start of
-the paired key's SHA-256), `BAD` (bad signatures so far), `MS` (the run's length) and `ERROR`.
-The events of one run share the journal's `_PID`. If the journal call fails, the line
-goes to syslog alone, without these fields. Events never hold the challenge, the signature or a
-key.
+`MESSAGE` is the event's `key=value` line, and each key also comes as its own field,
+`TINYTOUCH_<KEY>`: `SERVICE`, `USER`, `TTY`, `MODE` (`timed` or `listener`), `EVENT`, `TIMEOUT`,
+`RESULT`, `REASON`, `KEY` (the start of the paired key's SHA-256), `BAD`, `MS` and `ERROR`, as
+the kind has them. The events of one run share the journal's `_PID`. Events never hold the
+challenge, the signature or a key.
 
-Under `sudo` and polkit the verifier runs as root, so its events land in the system journal,
-which members of `wheel`, `adm` and `systemd-journal` can read, for example with
-`journalctl -f -t tinytouch-verify -o json`. Under the lock screen it runs as you, so they land
-in your own journal (`journalctl --user`).
+## Limits
+
+- This is our own code in the authentication path. It fails toward the password, but it has not
+  had an outside review.
+- A touch approves whichever request is waiting for one. A program running as you can keep a
+  `sudo` of its own waiting, out of sight, and take your next touch; the `waiting` event above
+  is how a tray can show each request.
+- The fingerprint sensor has no liveness detection, and its false-match rate is not published.
+  Wrong fingers are not counted or rate-limited by the host, which cannot see them.
+- A `tinytouch.py` command that asks for a touch also lets the card sign for a short time
+  without a new one. The verifier tells that window from a touch's and rejects it. With no
+  finger enrolled, such a command needs no touch at all.
+- Two prompts waiting at once race for one touch: one of them gets it, or neither if one had
+  only just started; touch again. Before the lock screen's first wake nothing holds the card, so
+  a touch then could approve a request hidden behind it.
+- A factory reset erases the keys and turns `piv_auto_type` back on (`status --check` reports
+  it).
+- `kde-fingerprint` is fprintd's service: a fingerprint reader handled by fprintd would be
+  passed over by the lock screen's line.
+
+## Removing everything
+
+Undo each PAM file (sudo, polkit, lock screen), the `pcscd` drop-in and the udev rules as
+described above, then `sudo rm -r /usr/local/lib/tinytouch /etc/tinytouch /var/lib/tinytouch`.
+This also deletes the backups, including the saved `sudo` file.
 
 ## Tests
-
-The tests are run by hand, from the repository root:
 
     python3 -m unittest discover -s linux/tests

@@ -184,7 +184,7 @@ class FakeCard:
     def _general_authenticate(self, p2: int, data: bytes) -> bytes:
         """handle_general_authenticate on the verifier's 7C{82 00, 81 <256 bytes>}. The accounting
         is piv.c's: a slot already used is refused only without repeats, and the window closes
-        when no operation is left or, without repeats, when both slots are used. Not modelled:
+        when no operation is left or, without repeats, when both slots are used. Not modeled:
         the firmware spends the window before it checks the challenge's length; this card
         answers 6A80 to anything but a full-size challenge and spends nothing."""
         if data[:10] != GA_TEMPLATE or len(data) != 266:
