@@ -6,7 +6,7 @@ lock screen, while the password always still works.
 
 Written for and tested on Arch Linux with KDE Plasma 6; other distributions need other package
 names and paths. Needs Python 3.10 or newer and the packages
-`ccid opensc pcsc-tools python-pyscard python-cryptography`. Commands are run from the
+`ccid pcsc-tools python-pyscard python-cryptography`. Commands are run from the
 repository's root.
 
 ## Device access
